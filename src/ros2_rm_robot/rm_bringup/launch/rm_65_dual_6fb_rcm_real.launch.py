@@ -74,7 +74,7 @@ def generate_launch_description():
             DeclareLaunchArgument("velocity_scaling", default_value="0.02"),
             DeclareLaunchArgument("acceleration_scaling", default_value="0.02"),
             DeclareLaunchArgument("max_rcm_rotation_deg", default_value="8.0"),
-            DeclareLaunchArgument("max_rcm_insertion_m", default_value="0.010"),
+            DeclareLaunchArgument("max_rcm_insertion_m", default_value="0.015"),
         ]
     )
 

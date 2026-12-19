@@ -338,11 +338,13 @@ class PaintedLesionSegmenter(Segmenter):
         red: np.ndarray,
         liver_mask: np.ndarray,
     ) -> list[np.ndarray]:
-        median_v = float(np.median(v[liver_mask]))
-        candidate = liver_mask & red & (s >= 60)
-        candidate &= v.astype(np.int16) >= (median_v + 12)
-        candidate &= v.astype(np.int16) <= (median_v + 45)
-        candidate = PhantomMaterialSegmenter._clean(candidate, open_size=3, close_size=15)
+        # The square is only a local bright patch. One side of the liver is
+        # also brighter from the lamp, so a global median cutoff swallows it.
+        blur = cv2.GaussianBlur(v, (0, 0), 16)
+        candidate = liver_mask & red & (s >= 80)
+        candidate &= v.astype(np.int16) >= (blur.astype(np.int16) + 6)
+        candidate = PhantomMaterialSegmenter._clean(candidate, open_size=3, close_size=11)
+        liver_area = float(np.count_nonzero(liver_mask))
         contours, _ = cv2.findContours(candidate.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         scored: list[tuple[float, np.ndarray]] = []
         for contour in contours:
@@ -357,7 +359,7 @@ class PaintedLesionSegmenter(Segmenter):
             cv2.drawContours(hull_mask, [hull], -1, 255, thickness=cv2.FILLED)
             filled = hull_mask.astype(bool) & liver_mask
             area = float(np.count_nonzero(filled))
-            if area < self.min_area or area > self.max_area:
+            if area < self.min_area or area > self.max_area or area > 0.22 * liver_area:
                 continue
             fill = area / max(1.0, float(w * h_box))
             if fill < 0.45:
@@ -437,11 +439,13 @@ class PhantomMaterialSegmenter:
     """
 
     def __init__(self, profile: str = "legacy") -> None:
-        if profile not in {"legacy", "painted"}:
+        if profile not in {"legacy", "painted", "endoscope", "endoscope-bright", "endoscope-dark", "endoscope-deep"}:
             raise ValueError(f"Unknown material profile: {profile}")
         self.profile = profile
 
     def predict_all(self, color_bgr: np.ndarray) -> dict[str, np.ndarray]:
+        if self.profile in {"endoscope", "endoscope-bright", "endoscope-dark", "endoscope-deep"}:
+            return self._predict_endoscope(color_bgr)
         if self.profile == "painted":
             return self._predict_painted(color_bgr)
 
@@ -528,35 +532,50 @@ class PhantomMaterialSegmenter:
 
         red = (h <= 14) | (h >= 170)
 
-        # F: hard omentum, the yellow stalk and lumpy yellow barrier in the
-        # middle of the painted model. Segment it before bowel so the peach
-        # bowel mask does not merge through the yellow parts.
-        omentum_raw = (h >= 18) & (h <= 38) & (s >= 95) & (v >= 75) & (v <= 255)
+        # Colors sampled from the current phantom photo:
+        # omentum H18-20 S220-250 V150-175, bowel H6-9 S130-165 V130-181,
+        # liver H3-6 S160-220 V76-124, gallbladder H78-81 S140-160 V45-50.
+        omentum_raw = (h >= 14) & (h <= 36) & (s >= 150) & (v >= 90)
         omentum = self._keep_components(
             self._clean(omentum_raw, open_size=3, close_size=11),
             min_area=max(300, int(0.0008 * img_h * img_w)),
             max_components=3,
         )
 
-        # Liver and colon share the same red hue. A closer, brighter liver
-        # crosses V=100 and used to be swallowed by the bowel gate. Split them
-        # by shape: the liver is a solid mass, the colon is a curved tube.
-        liver, bowel = self._split_liver_and_bowel(red, s, v, omentum)
-
-        # C: gallbladder is the dark green/gray oval near the lower middle. The
-        # mask intentionally accepts low saturation because the paint is muted.
-        gall_raw = (h >= 38) & (h <= 100) & (s >= 45) & (v >= 25) & (v <= 195)
-        gallbladder = self._keep_components(
-            self._clean(gall_raw, open_size=5, close_size=19),
-            min_area=250,
-            max_components=2,
+        # Colon is the same hue family as the liver, but clearly brighter.
+        bowel_raw = red & (s >= 80) & (s <= 200) & (v >= 128) & (v <= 230)
+        bowel_raw &= ~omentum
+        bowel = self._keep_components(
+            self._clean(bowel_raw, open_size=3, close_size=9),
+            min_area=max(1200, int(0.0015 * img_h * img_w)),
+            max_components=3,
         )
 
-        # D: small red/blue vessel or forbidden-zone markings on the white tray.
-        red_mark = ((h <= 9) | (h >= 170)) & (s >= 90) & (v >= 40) & (v <= 185)
-        blue_mark = (h >= 88) & (h <= 135) & (s >= 45) & (v >= 35) & (v <= 230)
-        vessel = red_mark | blue_mark
-        vessel &= ~gallbladder & ~liver & ~bowel & ~omentum
+        liver_raw = red & (s >= 110) & (v >= 40) & (v <= 124)
+        liver_raw &= ~omentum & ~bowel
+        liver = self._keep_components(
+            self._clean(liver_raw, open_size=5, close_size=15),
+            min_area=max(4000, int(0.01 * img_h * img_w)),
+            max_components=1,
+        )
+
+        # Gallbladder is the dark green teardrop under the liver.
+        gall_raw = (h >= 65) & (h <= 105) & (s >= 80) & (v >= 25) & (v <= 110)
+        gall_raw &= ~omentum & ~liver & ~bowel
+        gallbladder = self._keep_components(
+            self._clean(gall_raw, open_size=5, close_size=15),
+            min_area=250,
+            max_components=1,
+        )
+
+        # D: small red/blue forbidden-zone marks on the white tray. Red liver
+        # pixels are not marks, so red candidates must sit on the pale board
+        # and outside the organs.
+        organ = cv2.dilate((liver | bowel | omentum | gallbladder).astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+        white_board = cv2.dilate(((s <= 40) & (v >= 140)).astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+        red_mark = red & (s >= 100) & (v >= 40) & (v <= 170) & white_board
+        blue_mark = (h >= 90) & (h <= 140) & (s >= 50) & (v >= 30) & (v <= 180)
+        vessel = (red_mark | blue_mark) & ~organ
         vessel = self._keep_components(
             self._clean(vessel, open_size=3, close_size=5),
             min_area=70,
@@ -583,6 +602,431 @@ class PhantomMaterialSegmenter:
             "vessel": vessel,
             "lesion": lesion,
         }
+
+    def _predict_endoscope(self, color_bgr: np.ndarray) -> dict[str, np.ndarray]:
+        """Painted phantom under the close, bright endoscope light.
+
+        The scope pushes liver value above the D405 gate, so the old V<=124
+        rule kept only the darker square around the dome. Close and blur the
+        masks so the outline follows the organ instead of every pixel step.
+        """
+        hsv = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        img_h, img_w = h.shape
+        empty = np.zeros(color_bgr.shape[:2], dtype=bool)
+        red = (h <= 16) | (h >= 170)
+
+        omentum_raw = (h >= 16) & (h <= 40) & (s >= 110) & (v >= 120)
+        omentum = self._keep_components(
+            self._smooth_mask(omentum_raw, close_size=27, blur=11),
+            min_area=max(400, int(0.001 * img_h * img_w)),
+            max_components=2,
+        )
+
+        # Liver is the saturated red organ (S >= 130). Bowel is the paler colon
+        # (S <= 125). Those gates do not share a color. Enclosed pale pixels, such
+        # as the lesion square, stay inside the liver. The colon outside does not,
+        # and the later close must not grow either outline back over the other.
+        liver_core = red & (s >= 130) & (v >= 40) & (v <= 210)
+        liver_body = self._fill_enclosed(liver_core)
+        # The colon reads a little past hue 16. Its underside is darker, and the
+        # lit face — especially the right arm — is brighter than 245, so a value
+        # cap was leaving that arm as a hollow outline. Saturation follows the
+        # pink of the phantom photo, up to about 150. The green gallbladder is
+        # excluded here so a later close cannot grow the colon onto it.
+        bowel_hue = (h <= 24) | (h >= 170)
+        gall_hue = (h >= 78) & (h <= 105) & (s >= 100) & (v <= 100)
+        bowel_raw = bowel_hue & (s >= 32) & (s <= 150) & (v >= 110)
+        bowel_raw &= ~omentum & ~liver_body & ~gall_hue
+        bowel = self._keep_components(
+            self._smooth_mask(bowel_raw, close_size=35, blur=27),
+            min_area=max(1500, int(0.004 * img_h * img_w)),
+            max_components=2,
+        )
+        # The bright arm can still split off. Close that gap, then take the
+        # color back off the liver, omentum, and gallbladder.
+        bowel_u8 = cv2.morphologyEx(
+            bowel.astype(np.uint8) * 255,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)),
+        )
+        bowel = (bowel_u8 > 0) & ~omentum & ~liver_body & ~gall_hue
+
+        liver_raw = liver_body & ~omentum & ~bowel
+        liver = self._keep_components(
+            self._smooth_mask(liver_raw, close_size=35, blur=15),
+            min_area=max(4000, int(0.01 * img_h * img_w)),
+            max_components=1,
+        )
+        liver &= ~bowel
+
+        # The gallbladder is the dark green organ beside the omentum
+        # (about H 78-105, S 100-240, V 35-90). A wider value range was taking
+        # the black squares of the calibration cube, which sit well away from
+        # the omentum. Use the unsmoothed liver: the closed outline spreads
+        # onto the green organ and used to erase it. A leaf-shaped gallbladder
+        # is longer than 3:1, so the shaft reject must stay above that.
+        # A wide close was painting over the blue vessel next to the green organ.
+        gall_raw = (h >= 78) & (h <= 105) & (s >= 100) & (s <= 240) & (v >= 35) & (v <= 90)
+        gall_raw &= ~omentum & ~liver_raw & ~bowel
+        if int(np.count_nonzero(omentum)) > 200:
+            # Keep a component that touches the omentum neighborhood. Clipping
+            # the mask there used to cut off the far half of the gallbladder.
+            reach = max(81, int(0.16 * img_w) | 1)
+            near_omentum = cv2.dilate(
+                omentum.astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)),
+            ).astype(bool)
+            touched = gall_raw & near_omentum
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(gall_raw.astype(np.uint8), 8)
+            kept = np.zeros(gall_raw.shape, dtype=bool)
+            for idx in range(1, count):
+                if int(stats[idx, cv2.CC_STAT_AREA]) < 80:
+                    continue
+                comp = labels == idx
+                if np.any(comp & touched):
+                    kept |= comp
+            gall_raw = kept
+        gallbladder = self._keep_components(
+            self._smooth_mask(gall_raw, close_size=9, blur=7),
+            min_area=200,
+            max_components=1,
+        )
+        gallbladder = self._drop_elongated(gallbladder, max_aspect=4.5)
+
+        border = np.zeros(h.shape, dtype=bool)
+        border[:8, :] = True
+        border[-8:, :] = True
+        border[:, :8] = True
+        border[:, -8:] = True
+        # Endoscope "white" is slightly blue (S around 50), and the painted
+        # vessel is a saturated blue patch of about a thousand pixels.
+        white_near = cv2.dilate(((s <= 80) & (v >= 165)).astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool)
+        blue_mark = (h >= 96) & (h <= 125) & (s >= 150) & (v >= 70) & (v <= 190)
+        # Subtract the kept gallbladder, not every pixel in its wide hue gate.
+        # The blue vessel sits at H~104, inside that gate, and used to be erased
+        # before its own area check.
+        vessel = blue_mark & white_near & ~liver_raw & ~bowel & ~omentum & ~gallbladder & ~border
+        vessel = self._keep_components(
+            self._clean(vessel, open_size=3, close_size=7),
+            min_area=200,
+            max_components=2,
+            max_area=3000,
+        )
+
+        if self.profile == "endoscope-bright":
+            lesion = self._endoscope_lesion_circle_bright(color_bgr, liver)
+        elif self.profile == "endoscope-dark":
+            lesion = self._endoscope_lesion_circle_dark(color_bgr, liver)
+        elif self.profile == "endoscope-deep":
+            lesion = self._endoscope_lesion_circle_deep(color_bgr, liver)
+        else:
+            lesion = self._endoscope_lesion_circle(color_bgr, liver)
+        liver = liver & ~lesion & ~gallbladder & ~vessel & ~omentum
+        return {
+            "liver": liver,
+            "kidney": empty.copy(),
+            "bowel": bowel,
+            "omentum": omentum,
+            "gallbladder": gallbladder,
+            "vessel": vessel,
+            "lesion": lesion,
+        }
+
+    @staticmethod
+    def _fill_enclosed(core: np.ndarray) -> np.ndarray:
+        """Close small gaps, then keep holes that are inside the organ."""
+        image = (core.astype(np.uint8) * 255)
+        image = cv2.morphologyEx(image, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        filled = image.copy()
+        flood_mask = np.zeros((image.shape[0] + 2, image.shape[1] + 2), np.uint8)
+        if image[0, 0] == 0:
+            seed = (0, 0)
+        else:
+            empty = np.column_stack(np.nonzero(image == 0))
+            if empty.size == 0:
+                return image > 0
+            seed = (int(empty[0, 1]), int(empty[0, 0]))
+        cv2.floodFill(filled, flood_mask, seed, 255)
+        holes = filled == 0
+        return (image > 0) | holes
+
+    @staticmethod
+    def _smooth_mask(mask: np.ndarray, close_size: int, blur: int) -> np.ndarray:
+        image = mask.astype(np.uint8) * 255
+        if close_size > 1:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
+            image = cv2.morphologyEx(image, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(image, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        filled = np.zeros_like(image)
+        if contours:
+            cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+        else:
+            filled = image
+        radius = max(3, int(blur) | 1)
+        filled = cv2.GaussianBlur(filled, (radius, radius), 0)
+        return filled >= 127
+
+    @staticmethod
+    def _endoscope_lesion_circle(color_bgr: np.ndarray, liver: np.ndarray) -> np.ndarray:
+        """Fit one circle to the pale pink dome. The dark groove is not the lesion.
+
+        On this phantom the dome is less saturated and brighter than the square
+        around it (about S 45-115, V 165-220). The grooves are the saturated
+        dark red. Following those grooves made the circle jump around the square.
+        """
+        circle = np.zeros(liver.shape, dtype=bool)
+        if int(np.count_nonzero(liver)) < 500:
+            return circle
+        hsv = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        red = (hue <= 12) | (hue >= 170)
+        core = liver & red & (sat >= 45) & (sat <= 115) & (val >= 165) & (val <= 220)
+        core_u8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        core_u8 = cv2.morphologyEx(core_u8, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(core_u8, 8)
+        ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27))
+        best_score = -1.0
+        seed: tuple[float, float] | None = None
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if area < 900 or area > 4500:
+                continue
+            width = int(stats[idx, cv2.CC_STAT_WIDTH])
+            height = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            short = max(1, min(width, height))
+            if max(width, height) / short > 1.9:
+                continue
+            if area / max(1, width * height) < 0.32:
+                continue
+            comp = labels == idx
+            ring = cv2.dilate(comp.astype(np.uint8), ring_kernel).astype(bool) & ~comp & red & liver
+            if int(np.count_nonzero(ring)) < 60:
+                continue
+            sat_gap = float(np.median(sat[ring])) - float(np.median(sat[comp]))
+            val_gap = float(np.median(val[comp])) - float(np.median(val[ring]))
+            # The groove around the dome is darker and more saturated than the dome.
+            if sat_gap < 25 or val_gap < 15:
+                continue
+            score = sat_gap + 0.5 * val_gap
+            if score > best_score:
+                best_score = score
+                seed = (float(centroids[idx, 0]), float(centroids[idx, 1]))
+        if seed is None:
+            return circle
+        sx, sy = seed
+        yy, xx = np.ogrid[: liver.shape[0], : liver.shape[1]]
+        near = (xx - sx) ** 2 + (yy - sy) ** 2 <= 42 ** 2
+        body = near & liver & red & (sat <= 140) & (val >= 125) & (val <= 230)
+        body_u8 = cv2.morphologyEx(body.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        body_u8 = cv2.morphologyEx(body_u8, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats((body_u8 > 0).astype(np.uint8), 8)
+        seed_x, seed_y = int(round(sx)), int(round(sy))
+        if not (0 <= seed_y < labels.shape[0] and 0 <= seed_x < labels.shape[1]) or labels[seed_y, seed_x] == 0:
+            return circle
+        body_comp = labels == labels[seed_y, seed_x]
+        ys, xs = np.nonzero(body_comp)
+        if xs.size < 180:
+            return circle
+        cx = float(np.mean(xs))
+        cy = float(np.mean(ys))
+        dist = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
+        radius = float(np.percentile(dist, 92))
+        radius = float(np.clip(radius, 16.0, 40.0))
+        drawn = np.zeros(liver.shape, dtype=np.uint8)
+        cv2.circle(drawn, (int(round(cx)), int(round(cy))), int(round(radius)), 255, thickness=cv2.FILLED)
+        return drawn.astype(bool) & liver
+
+    @staticmethod
+    def _endoscope_lesion_circle_dark(color_bgr: np.ndarray, liver: np.ndarray) -> np.ndarray:
+        """Dark red dome from the 2026-10-16 clip.
+
+        The ring is saturated and dark (about S>=165, V 70-120). The cap in
+        the middle is a little lighter, so it shows up as a round hole. The
+        pale-pink and bright-red gates do not see this dome.
+        """
+        circle = np.zeros(liver.shape, dtype=bool)
+        if int(np.count_nonzero(liver)) < 500:
+            return circle
+        hsv = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        red = (hue <= 12) | (hue >= 170)
+        ring = liver & red & (sat >= 165) & (val >= 70) & (val <= 120)
+        closed = cv2.morphologyEx(ring.astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        filled = closed.copy()
+        flood_mask = np.zeros((closed.shape[0] + 2, closed.shape[1] + 2), np.uint8)
+        cv2.floodFill(filled, flood_mask, (0, 0), 255)
+        holes = (filled == 0).astype(np.uint8)
+        dark = closed > 0
+
+        def inside_the_ring(x: float, y: float) -> bool:
+            """A top-edge highlight has no dark ring above it. The dome does."""
+            above = below = False
+            ix = int(round(x))
+            for rad in (18, 28, 38):
+                up = int(round(y - rad))
+                down = int(round(y + rad))
+                if 0 <= up < dark.shape[0] and 0 <= ix < dark.shape[1] and dark[up, ix]:
+                    above = True
+                if 0 <= down < dark.shape[0] and 0 <= ix < dark.shape[1] and dark[down, ix]:
+                    below = True
+            return above and below
+
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(holes, 8)
+        best_area = 0
+        center: tuple[float, float] | None = None
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if area < 200 or area > 2500:
+                continue
+            width = int(stats[idx, cv2.CC_STAT_WIDTH])
+            height = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            short = max(1, min(width, height))
+            if max(width, height) / short > 1.6:
+                continue
+            comp = labels == idx
+            if float(np.median(val[comp])) < 100 or float(np.median(sat[comp])) > 190:
+                continue
+            cx = float(centroids[idx, 0])
+            cy = float(centroids[idx, 1])
+            if not inside_the_ring(cx, cy):
+                continue
+            if area > best_area:
+                best_area = area
+                center = (cx, cy)
+        body = liver & red & (sat >= 170) & (val >= 70) & (val <= 115)
+        body_u8 = cv2.morphologyEx(body.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        body_u8 = cv2.morphologyEx(body_u8, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        bcount, blabels, bstats, bcent = cv2.connectedComponentsWithStats(body_u8, 8)
+        body_center: tuple[float, float] | None = None
+        body_area = 0
+        for idx in range(1, bcount):
+            area = int(bstats[idx, cv2.CC_STAT_AREA])
+            if area < 1500 or area > 16000:
+                continue
+            width = int(bstats[idx, cv2.CC_STAT_WIDTH])
+            height = int(bstats[idx, cv2.CC_STAT_HEIGHT])
+            short = max(1, min(width, height))
+            if max(width, height) / short > 1.45:
+                continue
+            bx = float(bcent[idx, 0])
+            by = float(bcent[idx, 1])
+            if center is not None and np.hypot(bx - center[0], by - center[1]) > 120:
+                continue
+            if area > body_area:
+                body_area = area
+                body_center = (bx, by)
+        if center is None and body_center is None:
+            return circle
+        if center is None:
+            sx, sy = body_center
+            radius = 32.0
+        elif body_center is None:
+            sx, sy = center
+            radius = float(np.clip(np.sqrt(best_area / np.pi) * 1.8, 20.0, 36.0))
+        else:
+            # The bright spot sits on the upper slope. Lean toward the dark
+            # body so the cross stays in the middle of the dome.
+            gap = float(np.hypot(body_center[0] - center[0], body_center[1] - center[1]))
+            sx = 0.35 * center[0] + 0.65 * body_center[0]
+            sy = 0.35 * center[1] + 0.65 * body_center[1]
+            radius = float(np.clip(max(gap, 16.0) * 1.3, 28.0, 40.0))
+        drawn = np.zeros(liver.shape, dtype=np.uint8)
+        cv2.circle(drawn, (int(round(sx)), int(round(sy))), int(round(radius)), 255, thickness=cv2.FILLED)
+        return drawn.astype(bool) & liver
+
+    @staticmethod
+    def _endoscope_lesion_circle_deep(color_bgr: np.ndarray, liver: np.ndarray) -> np.ndarray:
+        """Deep red ringed dome from the 2026-10-16 final phantom.
+
+        The dome and its grooves are darker and more saturated than the liver
+        around them (about S>=185, V 55-110). The bright corner of the square
+        is less saturated, so the older dark-cap gate locks there and walks up.
+        The circle is the middle of this saturated square, not that corner.
+        """
+        circle = np.zeros(liver.shape, dtype=bool)
+        if int(np.count_nonzero(liver)) < 500:
+            return circle
+        hsv = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        red = (hue <= 12) | (hue >= 170)
+        core = liver & red & (sat >= 185) & (val >= 55) & (val <= 110)
+        closed = cv2.morphologyEx(core.astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats((closed > 0).astype(np.uint8), 8)
+        best_area = 0
+        center: tuple[float, float] | None = None
+        span = 0
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if area < 8000 or area > 60000:
+                continue
+            width = int(stats[idx, cv2.CC_STAT_WIDTH])
+            height = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            short = max(1, min(width, height))
+            if max(width, height) / short > 1.45:
+                continue
+            if area > best_area:
+                best_area = area
+                span = short
+                center = (float(centroids[idx, 0]), float(centroids[idx, 1]))
+        if center is None:
+            return circle
+        radius = float(np.clip(span * 0.18, 32.0, 46.0))
+        drawn = np.zeros(liver.shape, dtype=np.uint8)
+        cv2.circle(drawn, (int(round(center[0])), int(round(center[1]))), int(round(radius)), 255, thickness=cv2.FILLED)
+        return drawn.astype(bool) & liver
+
+    @staticmethod
+    def _endoscope_lesion_circle_bright(color_bgr: np.ndarray, liver: np.ndarray) -> np.ndarray:
+        """Bright-red dome from the 2026-10-15 endoscope clip.
+
+        That dome reads about H 0-8, S 120-150, V 210-230. The older gate
+        keeps only a darker, more saturated core (S>=165, V<=175).
+        """
+        circle = np.zeros(liver.shape, dtype=bool)
+        if int(np.count_nonzero(liver)) < 500:
+            return circle
+        hsv = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        red = (hue <= 8) | (hue >= 170)
+        blur = cv2.GaussianBlur(val, (0, 0), 18)
+        core = liver & red & (sat >= 80) & (sat <= 165) & (val >= 165) & (val <= 240)
+        core &= val.astype(np.int16) >= (blur.astype(np.int16) + 8)
+        core_u8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(core_u8, 8)
+        best: np.ndarray | None = None
+        best_val = -1.0
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if area < 500 or area > 9000:
+                continue
+            width = int(stats[idx, cv2.CC_STAT_WIDTH])
+            height = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            short = max(1, min(width, height))
+            if max(width, height) / short > 2.0:
+                continue
+            if area / max(1, width * height) < 0.3:
+                continue
+            comp = labels == idx
+            val_med = float(np.median(val[comp]))
+            if val_med > best_val:
+                best_val = val_med
+                best = comp
+        if best is None:
+            return circle
+        contours, _ = cv2.findContours(best.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return circle
+        (cx, cy), radius = cv2.minEnclosingCircle(max(contours, key=cv2.contourArea))
+        drawn = np.zeros(liver.shape, dtype=np.uint8)
+        cv2.circle(
+            drawn,
+            (int(round(cx)), int(round(cy))),
+            max(12, int(round(radius))),
+            255,
+            thickness=cv2.FILLED,
+        )
+        return drawn.astype(bool) & liver
 
     def _split_liver_and_bowel(
         self,
@@ -647,6 +1091,23 @@ class PhantomMaterialSegmenter:
         out = np.zeros(mask.shape, dtype=bool)
         for _, idx in comps[:max_components]:
             out |= labels == idx
+        return out
+
+    @staticmethod
+    def _drop_elongated(mask: np.ndarray, max_aspect: float) -> np.ndarray:
+        """Remove shaft-like components. A gallbladder is a compact blob."""
+        src = mask.astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(src, 8)
+        out = np.zeros(mask.shape, dtype=bool)
+        for idx in range(1, count):
+            comp = (labels == idx).astype(np.uint8)
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            (_, _), (width, height), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+            short = max(1.0, min(width, height))
+            if max(width, height) / short <= max_aspect:
+                out |= labels == idx
         return out
 
     @staticmethod

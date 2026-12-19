@@ -17,6 +17,8 @@
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <moveit/planning_scene_interface/planning_scene_interface.h>
 #include <moveit/robot_state/robot_state.h>
+#include <moveit/robot_state/conversions.h>
+#include <moveit_msgs/srv/get_state_validity.hpp>
 #include <moveit_msgs/msg/collision_object.hpp>
 #include <moveit_msgs/msg/robot_trajectory.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -24,6 +26,7 @@
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/u_int64.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -74,6 +77,15 @@ public:
       "rcm_demo/rcm_point", rclcpp::QoS(10));
     motion_busy_pub_ = create_publisher<std_msgs::msg::Bool>(
       "rcm_demo/motion_busy", rclcpp::QoS(1).transient_local());
+    playback_result_pub_ = create_publisher<std_msgs::msg::String>(
+      "rcm_demo/playback_result", rclcpp::QoS(20).transient_local());
+    playback_target_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "rcm_demo/playback_target", rclcpp::QoS(10),
+      [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr target) {
+        onPlaybackTarget(target);
+      });
+    state_validity_client_ = create_client<moveit_msgs::srv::GetStateValidity>(
+      "check_state_validity");
     web_target_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "rcm_demo/web_target", rclcpp::QoS(10),
       [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr target) {
@@ -106,6 +118,7 @@ public:
       "rcm_demo/stop", rclcpp::QoS(10),
       [this](std_msgs::msg::Bool::ConstSharedPtr stop) {
         if (stop->data && move_group_) {
+          ++stop_generation_;
           move_group_->stop();
           RCLCPP_WARN(get_logger(), "收到 Web 遥控器停止命令");
         }
@@ -641,6 +654,114 @@ private:
     onInteractiveFeedback(feedback);
   }
 
+  void publishPlaybackResult(
+    const builtin_interfaces::msg::Time & stamp, const std::string & status,
+    const std::string & detail)
+  {
+    const uint64_t request_id = (uint64_t{static_cast<uint32_t>(stamp.sec)} << 32) |
+      stamp.nanosec;
+    std_msgs::msg::String result;
+    result.data = std::to_string(request_id) + "|" + status + "|" + detail;
+    playback_result_pub_->publish(result);
+    RCLCPP_INFO(get_logger(), "回放目标结果：%s", result.data.c_str());
+  }
+
+  void onPlaybackTarget(const geometry_msgs::msg::PoseStamped::ConstSharedPtr & target)
+  {
+    double target_error = 0.0;
+    if (!move_group_ || !interactive_server_ || !isPoseConsistentWithRcm(*target, target_error)) {
+      publishPlaybackResult(target->header.stamp, "rejected", "controller_not_ready_or_invalid_rcm_target");
+      return;
+    }
+    bool expected = false;
+    if (!motion_active_.compare_exchange_strong(expected, true)) {
+      publishPlaybackResult(target->header.stamp, "rejected", "controller_busy");
+      return;
+    }
+    if (motion_thread_.joinable()) {
+      motion_thread_.join();
+    }
+    const auto requested = *target;
+    const auto request_stop_generation = stop_generation_.load();
+    publishMotionBusy(true);
+    publishPlaybackResult(requested.header.stamp, "accepted", "planning");
+    motion_thread_ = std::thread([this, requested, request_stop_generation]() {
+        std::string status = "rejected";
+        std::string detail = "see_controller_log";
+        try {
+          const auto & position = requested.pose.position;
+          const auto & orientation = requested.pose.orientation;
+          moveToRcmTarget(
+            Eigen::Vector3d(position.x, position.y, position.z),
+            Eigen::Quaterniond(orientation.w, orientation.x, orientation.y, orientation.z),
+            true, &status, request_stop_generation);
+        } catch (const std::exception & exception) {
+          status = "exception";
+          detail = exception.what();
+          RCLCPP_ERROR(get_logger(), "回放目标异常：%s", exception.what());
+        }
+        publishMotionBusy(false);
+        motion_active_.store(false);
+        publishPlaybackResult(requested.header.stamp, status, detail);
+      });
+  }
+
+  void diagnosePlaybackPose(
+    const geometry_msgs::msg::Pose & pose,
+    const moveit_msgs::msg::RobotTrajectory & prefix, const std::string & label)
+  {
+    auto state = move_group_->getCurrentState(0.5);
+    if (!state) {
+      RCLCPP_WARN(get_logger(), "回放诊断 %s：当前关节状态不可用", label.c_str());
+      return;
+    }
+    const auto * group = state->getJointModelGroup(move_group_->getName());
+    if (!group) {
+      return;
+    }
+    if (!prefix.joint_trajectory.points.empty()) {
+      const auto & positions = prefix.joint_trajectory.points.back().positions;
+      const auto & names = prefix.joint_trajectory.joint_names;
+      if (positions.size() == names.size()) {
+        state->setVariablePositions(names, positions);
+      }
+    }
+    state->update();
+    RCLCPP_WARN(get_logger(),
+      "回放诊断 %s：候选位置=[%.6f, %.6f, %.6f]，从可达前缀末端求解 IK（仅诊断，不执行）",
+      label.c_str(), pose.position.x, pose.position.y, pose.position.z);
+    if (!state->setFromIK(group, pose, end_effector_link_, 0.1)) {
+      RCLCPP_WARN(get_logger(),
+        "回放诊断 %s：IK 未找到解；不能据此断言目标绝对不可达或存在碰撞", label.c_str());
+      return;
+    }
+    if (!state->satisfiesBounds(group)) {
+      RCLCPP_WARN(get_logger(), "回放诊断 %s：IK 候选违反关节限位", label.c_str());
+      return;
+    }
+    if (!state_validity_client_->service_is_ready()) {
+      RCLCPP_WARN(get_logger(), "回放诊断 %s：IK/关节限位通过，碰撞检查服务不可用", label.c_str());
+      return;
+    }
+    auto request = std::make_shared<moveit_msgs::srv::GetStateValidity::Request>();
+    moveit::core::robotStateToRobotStateMsg(*state, request->robot_state);
+    request->group_name = move_group_->getName();
+    auto future = state_validity_client_->async_send_request(request);
+    if (future.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+      state_validity_client_->remove_pending_request(future);
+      RCLCPP_WARN(get_logger(), "回放诊断 %s：碰撞检查服务超时", label.c_str());
+      return;
+    }
+    const auto result = future.get();
+    RCLCPP_WARN(get_logger(),
+      "回放诊断 %s：IK/关节限位通过，状态有效=%s，碰撞接触数=%zu；单点有效不代表连续路径可达",
+      label.c_str(), result->valid ? "true" : "false", result->contacts.size());
+    for (const auto & contact : result->contacts) {
+      RCLCPP_WARN(get_logger(), "回放诊断碰撞：%s <-> %s，深度 %.6f m",
+        contact.contact_body_1.c_str(), contact.contact_body_2.c_str(), contact.depth);
+    }
+  }
+
   void onPlaybackStartTarget(
     const geometry_msgs::msg::PoseStamped::ConstSharedPtr & target)
   {
@@ -772,8 +893,14 @@ private:
 
   bool moveToRcmTarget(
     const Eigen::Vector3d & target_tip, Eigen::Quaterniond goal_orientation,
-    bool preserve_goal_roll)
+    bool preserve_goal_roll, std::string * playback_status = nullptr,
+    uint64_t request_stop_generation = 0)
   {
+    const auto stop_generation = playback_status ? request_stop_generation : stop_generation_.load();
+    if (playback_status && stop_generation_.load() != stop_generation) {
+      *playback_status = "cancelled";
+      return false;
+    }
     const Eigen::Vector3d rcm_point = currentRcmPoint();
     geometry_msgs::msg::PoseStamped current = move_group_->getCurrentPose(end_effector_link_);
     double current_rcm_error = 0.0;
@@ -859,6 +986,10 @@ private:
     if (max_insertion > 0.0 &&
       insertion_delta > max_insertion + insertion_limit_tolerance_m)
     {
+      if (playback_status) {
+        RCLCPP_WARN(get_logger(), "回放目标超出单次轴向限幅，拒绝裁剪后执行");
+        return false;
+      }
       const double direction = goal_radius >= start_radius ? 1.0 : -1.0;
       const double requested_delta = insertion_delta;
       goal_radius = start_radius + direction * max_insertion;
@@ -871,6 +1002,13 @@ private:
       "RCM 轴向行程：当前尖端距远心点 %.3f m，目标 %.3f m，变化 %.3f m；轴向夹角 %.1f 度",
       start_radius, goal_radius, goal_radius - start_radius, axis_angle * 180.0 / kPi);
     const double eef_step = get_parameter("eef_step_m").as_double();
+    if (playback_status) {
+      *playback_status = "planning_failed";
+    }
+    geometry_msgs::msg::Pose diagnostic_pose;
+    geometry_msgs::msg::Pose diagnostic_goal;
+    moveit_msgs::msg::RobotTrajectory diagnostic_prefix;
+    bool have_diagnostic = false;
     double max_error = 0.0;
     moveit_msgs::msg::RobotTrajectory trajectory;
     std::vector<geometry_msgs::msg::Point> tip_path;
@@ -996,11 +1134,22 @@ private:
       RCLCPP_INFO(get_logger(),
         "RCM 路径方案 %zu 完成度 %.1f%%，MoveIt 错误码=%d",
         attempt + 1, fraction * 100.0, cartesian_error.val);
+      if (playback_status && attempt == 0 && !waypoints.empty() && fraction < 0.999) {
+        const auto next_waypoint = std::min(waypoints.size() - 1,
+          static_cast<std::size_t>(std::max(0.0, fraction) * waypoints.size()));
+        diagnostic_pose = waypoints[next_waypoint];
+        diagnostic_goal = waypoints.back();
+        diagnostic_prefix = candidate_trajectory;
+        have_diagnostic = true;
+        RCLCPP_WARN(get_logger(),
+          "回放直达路径未完成：下一候选路点索引 %zu/%zu（按完成比例估计，不是精确失败采样点）",
+          next_waypoint, waypoints.size());
+      }
       if (candidate_trajectory.joint_trajectory.points.empty()) {
         continue;
       }
       const bool is_complete = fraction >= 0.999;
-      const bool acceptable_axial_prefix = axial_motion && fraction >= 0.85;
+      const bool acceptable_axial_prefix = !playback_status && axial_motion && fraction >= 0.85;
       if (!is_complete && !acceptable_axial_prefix) {
         continue;
       }
@@ -1024,6 +1173,10 @@ private:
       break;
     }
     if (!path_found) {
+      if (have_diagnostic) {
+        diagnosePlaybackPose(diagnostic_pose, diagnostic_prefix, "直达路径中断附近");
+        diagnosePlaybackPose(diagnostic_goal, diagnostic_prefix, "最终目标");
+      }
       if (axial_motion) {
         RCLCPP_WARN(get_logger(),
           "轴向路径未完整规划（当前 %.3f m，目标 %.3f m）；可能超出机械臂可达行程或碰撞约束，不执行",
@@ -1037,6 +1190,13 @@ private:
 
     moveit::planning_interface::MoveGroupInterface::Plan plan;
     plan.trajectory_ = trajectory;
+    if (playback_status) {
+      if (stop_generation_.load() != stop_generation) {
+        *playback_status = "cancelled";
+        return false;
+      }
+      *playback_status = "execution_failed";
+    }
     const auto result = move_group_->execute(plan);
     if (result != moveit::core::MoveItErrorCode::SUCCESS) {
       RCLCPP_ERROR(get_logger(), "RCM 交互轨迹执行失败，MoveIt 错误码=%d", result.val);
@@ -1044,6 +1204,9 @@ private:
     }
 
     publishPathMarkers(rcm_point, tip_path);
+    if (playback_status) {
+      *playback_status = stop_generation_.load() == stop_generation ? "succeeded" : "cancelled";
+    }
     if (partial_axial_path) {
       RCLCPP_WARN(get_logger(),
         "轴向路径的可达部分已执行（%.1f%%），机械臂停在当前可达位置；最大 RCM 偏差 %.3f mm",
@@ -1254,6 +1417,10 @@ private:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr motion_busy_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr set_rcm_result_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr playback_start_result_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr playback_result_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr playback_target_sub_;
+  rclcpp::Client<moveit_msgs::srv::GetStateValidity>::SharedPtr state_validity_client_;
+  std::atomic<uint64_t> stop_generation_{0};
   rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr collision_scene_synced_pub_;
   rclcpp::CallbackGroup::SharedPtr set_rcm_point_callback_group_;
   rclcpp::CallbackGroup::SharedPtr perception_scene_callback_group_;

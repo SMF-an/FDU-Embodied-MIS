@@ -21,7 +21,7 @@ setup(
     maintainer="FDU Embodied MIS",
     maintainer_email="rm@todo.todo",
     description="Standalone browser joystick bridge for the RM65 RCM robot",
-    license="Apache-2.0",
+    license="PolyForm-Noncommercial-1.0.0",
     entry_points={
         "console_scripts": [
             "rcm_web_teleop = rm_rcm_web_teleop.server:main",
@@ -29,6 +29,9 @@ setup(
             "dual_rcm_calibrate = rm_rcm_web_teleop.rcm_calibrate:main",
             "robot_checkerboard_calibrate = rm_rcm_web_teleop.checkerboard_calibrate:main",
             "rcm_teaching_playback = rm_rcm_web_teleop.teaching_playback:main",
+            "rcm_return_to_start = rm_rcm_web_teleop.rcm_return_to_start:main",
+            "rcm_encode_session = rm_rcm_web_teleop.session_encode:main",
+            "endoscope_camera = rm_rcm_web_teleop.endoscope_camera:main",
         ],
     },
 )

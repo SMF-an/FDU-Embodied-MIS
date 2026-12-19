@@ -3,6 +3,7 @@ import json
 import math
 import os
 import base64
+import shutil
 import threading
 import time
 from datetime import datetime, timezone
@@ -19,8 +20,30 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
+from tf2_msgs.msg import TFMessage
+from tf2_ros import Buffer, TransformException
 
 from .server import clamp, multiply_quaternions, normalize_quaternion, rotate_vector
+from .session_recorder import (
+    CONCAT_NAME,
+    ENCODE_LOG_NAME,
+    FRAME_DIR_NAME,
+    MIN_FRAMES_FOR_VIDEO,
+    STATUS_OK,
+    TRAJECTORY_NAME,
+    VIDEO_NAME,
+    FrameRecorder,
+    build_manifest,
+    encode_video,
+    find_ffmpeg,
+    frame_durations,
+    frame_rows,
+    record_encoded_pts,
+    write_frames_csv,
+    write_frames_txt,
+    write_manifest,
+    write_trajectory_json,
+)
 
 
 class ServoController:
@@ -91,11 +114,25 @@ class ServoController:
             return False, self.message
         return True, f"目标位置 {target} 已发送"
 
-    def close(self):
+    def grip_reached(self, action):
+        if not self.connected:
+            raise RuntimeError(self.message)
+        key = "close_position" if action == "close" else "open_position"
+        target = max(int(self.settings["min_position"]), min(
+            int(self.settings["max_position"]), int(self.settings[key])
+        ))
+        with self.lock:
+            position, result, error = self.servo.ReadPos(int(self.settings["servo_id"]))
+            moving, moving_result, moving_error = self.servo.ReadMoving(int(self.settings["servo_id"]))
+        if result != 0 or error != 0 or moving_result != 0 or moving_error != 0:
+            raise RuntimeError("舵机位置或运动状态读取失败")
+        return not moving and abs(position - target) <= 5
+
+    def close(self, disable_torque=True):
         if self.port is None:
             return
         try:
-            if self.servo is not None and self.port_open:
+            if disable_torque and self.servo is not None and self.port_open:
                 with self.lock:
                     self.servo.write1ByteTxRx(
                         int(self.settings["servo_id"]), self.TORQUE_ENABLE, 0
@@ -112,6 +149,12 @@ class ServoController:
 
 class DualRcmWebTeleop(Node):
     SIDES = ("left", "right")
+    # The preview is throttled rather than sent at sensor rate: encoding every
+    # frame would compete with the operator's own picture. The resulting 66 ms
+    # minimum gap also has to stay above the recorder's 1/25 s PTS grid, or two
+    # frames could land on one timestamp and the frames.csv crosswalk would break.
+    CAMERA_ENCODE_PERIOD = 1.0 / 15.0
+    CAMERA_OVERLAY_TIMEOUT = 1.0
 
     def __init__(self):
         super().__init__("dual_rcm_web_teleop")
@@ -124,6 +167,8 @@ class DualRcmWebTeleop(Node):
         self.declare_parameter("step_insertion_m", 0.005)
         self.declare_parameter("large_step_multiplier", 2.0)
         self.declare_parameter("camera_topic", "/camera/camera/color/image_raw")
+        self.declare_parameter("camera_overlay_topic", "/perception/overlay")
+        self.declare_parameter("camera_overlay_enabled", True)
         self.declare_parameter("camera_jpeg_quality", 78)
         self.declare_parameter("data_directory", "")
         self.declare_parameter("calibration_file", "")
@@ -139,7 +184,10 @@ class DualRcmWebTeleop(Node):
         self._step_insertion = float(self.get_parameter("step_insertion_m").value)
         self._large_step_multiplier = float(self.get_parameter("large_step_multiplier").value)
         self._motion_mode = "fine"
+        self._control_mode = "rcm"
         self._camera_topic = self.get_parameter("camera_topic").value
+        self._camera_overlay_topic = self.get_parameter("camera_overlay_topic").value
+        self._camera_overlay_enabled = bool(self.get_parameter("camera_overlay_enabled").value)
         self._camera_jpeg_quality = int(self.get_parameter("camera_jpeg_quality").value)
         self._mode = "simulation" if self.get_parameter("use_sim_time").value else "real"
         if not 1 <= self._port <= 65535:
@@ -158,9 +206,38 @@ class DualRcmWebTeleop(Node):
         self._lock = threading.Lock()
         self._camera_condition = threading.Condition()
         self._camera_bridge = CvBridge()
+        # The RM65 dual launch publishes one `base_link` in each arm's
+        # namespaced TF tree (`/left_arm/tf` and `/right_arm/tf`).
+        self._base_frames = {"left": "base_link", "right": "base_link"}
+        self._tf_buffers = {side: Buffer() for side in self.SIDES}
+        self._tf_subscriptions = []
+        static_qos = rclpy.qos.QoSProfile(
+            depth=100,
+            durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
+        )
+        for side in self.SIDES:
+            self._tf_subscriptions.extend(
+                [
+                    self.create_subscription(
+                        TFMessage,
+                        f"/{side}_arm/tf",
+                        lambda message, arm=side: self._on_tf_message(arm, message, False),
+                        qos_profile_sensor_data,
+                    ),
+                    self.create_subscription(
+                        TFMessage,
+                        f"/{side}_arm/tf_static",
+                        lambda message, arm=side: self._on_tf_message(arm, message, True),
+                        static_qos,
+                    ),
+                ]
+            )
         self._camera_jpeg = None
         self._camera_sequence = 0
         self._camera_received = 0.0
+        self._camera_overlay_active = False
+        self._camera_overlay_received = None
         self._camera_width = 0
         self._camera_height = 0
         self._last_camera_encode = 0.0
@@ -182,6 +259,27 @@ class DualRcmWebTeleop(Node):
         self._teach_start_poses = {}
         self._teach_start_joints = {}
         self._teach_lock = threading.Lock()
+        # One synchronized video+trajectory take at a time. `state` drives the
+        # page: idle -> recording -> finalizing (encoding) -> idle. The camera
+        # callback reads `recorder` without a lock; FrameRecorder is internally
+        # thread safe and a late submit only costs a dropped-frame count.
+        self._session = {
+            "state": "idle",
+            "recorder": None,
+            "take_id": None,
+            "take_dir": None,
+            "t0_monotonic": 0.0,
+            "t0_utc": None,
+            "created_utc": None,
+            "elapsed_sec": 0.0,
+            "frames": 0,
+            "frames_dropped": 0,
+            "frame_writer_error": None,
+            "actions": 0,
+            "last_take_path": None,
+            "last_video_status": None,
+            "last_message": None,
+        }
         data_directory = self.get_parameter("data_directory").value
         if not data_directory:
             package_share = get_package_share_directory("rm_rcm_web_teleop")
@@ -190,7 +288,9 @@ class DualRcmWebTeleop(Node):
             )
             data_directory = os.path.join(workspace_root, "data")
         data_directory = os.path.abspath(os.path.expanduser(data_directory))
-        self._teach_directory = os.path.join(data_directory, "teachings")
+        self._data_directory = data_directory
+        os.makedirs(self._data_directory, mode=0o700, exist_ok=True)
+        self._sessions_directory = os.path.join(data_directory, "sessions")
         calibration_file = self.get_parameter("calibration_file").value
         self._calibration_path = os.path.abspath(os.path.expanduser(
             calibration_file or os.path.join(data_directory, "calibration", "dual_rcm_points.json")
@@ -213,8 +313,17 @@ class DualRcmWebTeleop(Node):
             self._on_camera_image,
             qos_profile_sensor_data,
         )
+        self._camera_overlay_sub = None
+        if self._camera_overlay_enabled:
+            self._camera_overlay_sub = self.create_subscription(
+                Image,
+                self._camera_overlay_topic,
+                lambda message: self._on_camera_image(message, overlay=True),
+                qos_profile_sensor_data,
+            )
         self.get_logger().info(
-            f"从 {self._calibration_path} 读取 RCM 标定；示教轨迹保存到 {self._teach_directory}"
+            f"从 {self._calibration_path} 读取 RCM 标定；同步录制保存到 "
+            f"{self._sessions_directory}"
         )
 
         for side in self.SIDES:
@@ -272,6 +381,11 @@ class DualRcmWebTeleop(Node):
         with self._lock:
             self._rcms[side] = message
             self._rcm_received[side] = time.monotonic()
+            with self._teach_lock:
+                if self._session["state"] == "recording":
+                    recorded = self._session.get("rcm_points", {}).get(side)
+                    if recorded != self._rcm_to_document(message):
+                        self._session["rcm_points_stable"] = False
 
     def _on_busy(self, side, message):
         with self._lock:
@@ -282,9 +396,17 @@ class DualRcmWebTeleop(Node):
                 elif self._active_saw_busy:
                     self._clear_active()
 
-    def _on_camera_image(self, message):
+    def _on_camera_image(self, message, *, overlay=False):
         now = time.monotonic()
-        if now - self._last_camera_encode < 1.0 / 15.0:
+        if overlay:
+            self._camera_overlay_received = now
+        if (
+            not overlay
+            and self._camera_overlay_received is not None
+            and now - self._camera_overlay_received < self.CAMERA_OVERLAY_TIMEOUT
+        ):
+            return
+        if now - self._last_camera_encode < self.CAMERA_ENCODE_PERIOD:
             return
         self._last_camera_encode = now
         try:
@@ -295,18 +417,43 @@ class DualRcmWebTeleop(Node):
                 [cv2.IMWRITE_JPEG_QUALITY, self._camera_jpeg_quality],
             )
             if not success:
+                if overlay:
+                    self._camera_overlay_received = None
                 return
         except Exception as error:
+            if overlay:
+                self._camera_overlay_received = None
             self.get_logger().warning(f"Cannot encode camera frame: {error}")
             return
 
+        jpeg = encoded.tobytes()
         with self._camera_condition:
-            self._camera_jpeg = encoded.tobytes()
+            self._camera_jpeg = jpeg
             self._camera_sequence += 1
             self._camera_received = now
+            self._camera_overlay_active = overlay
             self._camera_width = int(message.width)
             self._camera_height = int(message.height)
             self._camera_condition.notify_all()
+            sequence = self._camera_sequence
+            recorder = self._session["recorder"]
+        # Enqueued outside the condition and without waiting: the operator steers
+        # the robot through this same preview, so a slow disk may cost a recorded
+        # frame but must never delay the picture. The 1/15 s throttle above also
+        # keeps every gap above the recorder's 1/25 s PTS grid.
+        if recorder is not None:
+            recorder.submit(sequence, now, jpeg)
+
+    def _on_tf_message(self, side, message, is_static):
+        buffer = self._tf_buffers[side]
+        for transform in message.transforms:
+            try:
+                if is_static:
+                    buffer.set_transform_static(transform, f"{side}_arm")
+                else:
+                    buffer.set_transform(transform, f"{side}_arm")
+            except TransformException as error:
+                self.get_logger().debug(f"Ignoring invalid {side} TF: {error}")
 
     def wait_camera_frame(self, after_sequence, timeout):
         with self._camera_condition:
@@ -321,10 +468,17 @@ class DualRcmWebTeleop(Node):
             age = time.monotonic() - self._camera_received if self._camera_received else None
             return {
                 "topic": self._camera_topic,
+                "display_topic": (
+                    self._camera_overlay_topic if self._camera_overlay_active else self._camera_topic
+                ),
+                "overlay_active": self._camera_overlay_active and age is not None
+                and age < self.CAMERA_OVERLAY_TIMEOUT,
                 "available": age is not None and age < 2.0,
                 "age_sec": age,
                 "width": self._camera_width,
                 "height": self._camera_height,
+                # Lets the page tell a live picture from a frozen one.
+                "sequence": self._camera_sequence,
             }
 
     def agent_observation(self):
@@ -337,10 +491,16 @@ class DualRcmWebTeleop(Node):
         observation["agent"] = {
             "enabled": self._agent_enabled,
             "action_space": {
-                "tilt_x": "[-1,1], one fine RCM tilt step",
-                "tilt_y": "[-1,1], one fine RCM tilt step",
-                "insertion": "[-1,1], one fine insertion step",
+                "left": "[-1,1], one base-frame -X/+X translation step",
+                "right": "[-1,1], one base-frame +X translation step",
+                "forward": "[-1,1], one base-frame +Y translation step",
+                "backward": "[-1,1], one base-frame -Y translation step",
+                "up": "[-1,1], one base-frame +Z translation step",
+                "down": "[-1,1], one base-frame -Z translation step",
+                "insertion": "[-1,1], one axial insertion/retraction step",
                 "roll": "[-1,1], one fine axial roll step",
+                "tilt_x": "legacy [-1,1] RCM tilt input",
+                "tilt_y": "legacy [-1,1] RCM tilt input",
                 "gripper": ["hold", "open", "close"],
             },
             "max_action_hz": 1.0 / self._agent_max_action_period,
@@ -377,14 +537,20 @@ class DualRcmWebTeleop(Node):
         gripper = body.get("gripper", "hold")
         if gripper not in ("hold", "open", "close"):
             return 400, {"accepted": False, "error": "gripper must be hold, open, or close"}
-        values = {key: body.get(key, 0.0) for key in ("tilt_x", "tilt_y", "insertion", "roll")}
+        direction_keys = ("left", "right", "forward", "backward", "up", "down")
+        values = {key: body.get(key, 0.0) for key in (*direction_keys, "insertion", "roll")}
+        legacy_values = {key: body.get(key, 0.0) for key in ("tilt_x", "tilt_y")}
         try:
             values = {key: float(value) for key, value in values.items()}
+            legacy_values = {key: float(value) for key, value in legacy_values.items()}
         except (TypeError, ValueError):
             return 400, {"accepted": False, "error": "action values must be numbers"}
-        if not all(math.isfinite(value) and -1.0 <= value <= 1.0 for value in values.values()):
+        all_values = {**values, **legacy_values}
+        if not all(math.isfinite(value) and -1.0 <= value <= 1.0 for value in all_values.values()):
             return 400, {"accepted": False, "error": "action values must be finite and in [-1, 1]"}
-        has_motion = max(abs(value) for value in values.values()) >= 0.05
+        has_direction = max(abs(values[key]) for key in direction_keys) >= 0.05
+        has_legacy = max(abs(value) for value in legacy_values.values()) >= 0.05
+        has_motion = max(abs(value) for value in values.values()) >= 0.05 or has_legacy
         if has_motion and gripper != "hold":
             return 409, {"accepted": False, "error": "send motion and gripper actions separately"}
         if not has_motion and gripper == "hold":
@@ -392,7 +558,19 @@ class DualRcmWebTeleop(Node):
 
         status, result = 202, {"accepted": True, "arm": arm}
         if has_motion:
-            status, result = self.jog({"arm": arm, **values})
+            if has_direction:
+                jog_values = {
+                    "arm": arm,
+                    "control_mode": "cartesian",
+                    "base_x": values["right"] - values["left"],
+                    "base_y": values["forward"] - values["backward"],
+                    "base_z": values["up"] - values["down"],
+                    "insertion": values["insertion"],
+                    "roll": values["roll"],
+                }
+            else:
+                jog_values = {"arm": arm, **legacy_values, "insertion": values["insertion"], "roll": values["roll"]}
+            status, result = self.jog(jog_values)
         if status < 300 and gripper != "hold":
             grip_status, grip_result = self.control_gripper(arm, gripper)
             if grip_status >= 300:
@@ -525,14 +703,17 @@ class DualRcmWebTeleop(Node):
             return {
                 "mode": self._mode,
                 "motion_mode": self._motion_mode,
+                "control_mode": self._control_mode,
                 "step_angle_deg": math.degrees(self._step_angle) * self._motion_multiplier(),
                 "step_roll_deg": math.degrees(self._step_roll) * self._motion_multiplier(),
                 "step_insertion_mm": self._step_insertion * 1000.0 * self._motion_multiplier(),
+                "step_translation_mm": self._step_insertion * 1000.0 * self._motion_multiplier(),
                 "locked_by": self._active_arm,
                 "gripper_busy": self._active_gripper,
                 "camera": self.camera_state(),
                 "arms": arms,
                 "teaching": teaching,
+                "session": self.session_state(),
                 "calibration_points": calibration_points,
                 "calibration_file": self._calibration_path,
             }
@@ -541,19 +722,27 @@ class DualRcmWebTeleop(Node):
         return self._large_step_multiplier if self._motion_mode == "large" else 1.0
 
     def set_motion_mode(self, mode):
-        if mode not in ("fine", "large"):
-            return False, "mode must be fine or large"
+        if mode in ("fine", "large"):
+            control_mode = self._control_mode
+        elif mode in ("rcm", "cartesian"):
+            control_mode = mode
+            mode = self._motion_mode
+        else:
+            return False, "invalid motion mode"
         with self._lock:
             if self._active_arm is not None or self._active_gripper is not None or any(self._busy.values()):
                 return False, "请等待当前运动完成后再切换步长模式"
             self._motion_mode = mode
+            self._control_mode = control_mode
         return True, "精细调整" if mode == "fine" else "大步长"
 
     def teaching_start(self):
         now = time.monotonic()
         with self._lock:
             with self._teach_lock:
-                if self._teach_recording:
+                if self._session["state"] == "finalizing":
+                    return False, "正在保存上一段录制，请稍候"
+                if self._session["state"] != "idle":
                     return False, "already recording"
             if self._active_arm is not None or self._active_gripper is not None or any(self._busy.values()):
                 return False, "请等待双臂和舵机动作完成后再开始记录"
@@ -567,6 +756,17 @@ class DualRcmWebTeleop(Node):
                 for side in self.SIDES
             ):
                 return False, "等待左右臂最新关节状态后再开始记录"
+            camera_available = self.camera_state()["available"]
+            if not camera_available:
+                return False, "相机无图像，无法开始同步录制"
+            if any(
+                self._rcms[side] is None or now - self._rcm_received[side] > 1.0
+                for side in self.SIDES
+            ):
+                return False, "等待左右臂最新 RCM 点后再开始记录"
+            rcm_points = {
+                side: self._rcm_to_document(self._rcms[side]) for side in self.SIDES
+            }
             start_poses = {
                 side: self._pose_to_document(self._poses[side])
                 for side in self.SIDES
@@ -575,13 +775,64 @@ class DualRcmWebTeleop(Node):
                 side: self._joint_to_document(self._joints[side])
                 for side in self.SIDES
             }
+            try:
+                take_id, take_dir, created_utc = self._create_take_directory()
+                recorder = FrameRecorder(os.path.join(take_dir, FRAME_DIR_NAME), now)
+            except OSError as error:
+                self.get_logger().error(f"无法开始同步录制：{error}")
+                return False, f"无法创建录制目录：{error}"
             with self._teach_lock:
                 self._teach_recording = True
-                self._teach_started = time.monotonic()
+                # The recorder and every action share this one origin, which is
+                # what makes the alignment exact instead of measured.
+                self._teach_started = now
                 self._teach_actions = []
                 self._teach_start_poses = start_poses
                 self._teach_start_joints = start_joints
-        return True, "recording started"
+                self._session.update(
+                    {
+                        "state": "recording",
+                        "recorder": recorder,
+                        "take_id": take_id,
+                        "take_dir": take_dir,
+                        "t0_monotonic": now,
+                        "t0_utc": datetime.now(timezone.utc).isoformat(),
+                        "created_utc": created_utc,
+                        "rcm_points": rcm_points,
+                        "rcm_points_stable": True,
+                        "elapsed_sec": 0.0,
+                        "frames": 0,
+                        "frames_dropped": 0,
+                        "frame_writer_error": None,
+                        "actions": 0,
+                        "last_message": None,
+                    }
+                )
+        message = "正在录制画面和轨迹"
+        self.get_logger().info(f"{message}：{take_dir}")
+        return True, message
+
+    def _create_take_directory(self):
+        """A fresh sessions/<take_id>/ that never overwrites an earlier take."""
+        stamp = datetime.now(timezone.utc)
+        base = f"take_{stamp.strftime('%Y%m%dT%H%M%S')}{stamp.microsecond // 1000:03d}Z"
+        os.makedirs(self._sessions_directory, mode=0o700, exist_ok=True)
+        for attempt in range(5):
+            take_id = base if attempt == 0 else f"{base}_{attempt}"
+            take_dir = os.path.join(self._sessions_directory, take_id)
+            try:
+                os.makedirs(take_dir, mode=0o700, exist_ok=False)
+            except FileExistsError:
+                continue  # a clock that repeats a millisecond must not cost a take
+            return take_id, take_dir, stamp.isoformat()
+        raise OSError(f"无法在 {self._sessions_directory} 创建新的录制目录")
+
+    @staticmethod
+    def _rcm_to_document(point):
+        return {
+            "frame_id": point.header.frame_id,
+            "position": {"x": point.point.x, "y": point.point.y, "z": point.point.z},
+        }
 
     @staticmethod
     def _pose_to_document(pose):
@@ -601,32 +852,263 @@ class DualRcmWebTeleop(Node):
         }
 
     def teaching_stop(self):
+        with self._lock:
+            with self._teach_lock:
+                state = self._session["state"]
+                if state == "finalizing":
+                    return None, "正在保存上一段录制，请稍候"
+                if state != "recording":
+                    return None, "not recording"
+                # Claim the take before releasing the lock: a second stop now sees
+                # `finalizing` instead of starting a second finalize.
+                self._session["state"] = "finalizing"
+                self._teach_recording = False
+                session = dict(self._session)
+                actions = list(self._teach_actions)
+                start_poses = dict(self._teach_start_poses)
+                start_joints = dict(self._teach_start_joints)
+        # The camera callback stops feeding the recorder here, so the frames that
+        # arrived while the button was being pressed are still in the queue.
+        self._session["recorder"] = None
+
+        stop_monotonic = time.monotonic()
+        try:
+            result = self._finalize_take(
+                session, stop_monotonic, actions, start_poses, start_joints
+            )
+        except Exception as error:  # a take must never wedge the state machine
+            self.get_logger().error(f"录制收尾失败：{error}")
+            result = {
+                "take_dir": session["take_dir"],
+                "video_status": None,
+                "message": f"保存失败：{error}",
+            }
         with self._teach_lock:
-            if not self._teach_recording:
-                return None, "not recording"
-            actions = list(self._teach_actions)
-            self._teach_recording = False
-        if not actions:
-            return None, "no accepted actions"
-        os.makedirs(self._teach_directory, mode=0o700, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        path = os.path.join(self._teach_directory, f"dual_rcm_{stamp}.json")
-        document = {
-            "format": "rm_rcm_teaching_v2",
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "step_angle_deg": math.degrees(self._step_angle),
-            "step_roll_deg": math.degrees(self._step_roll),
-            "step_insertion_m": self._step_insertion,
-            "start_poses": self._teach_start_poses,
-            "start_joints": self._teach_start_joints,
-            "actions": actions,
-            "duration_sec": actions[-1]["time_sec"] if actions else 0.0,
+            self._session.update(
+                {
+                    "state": "idle",
+                    "recorder": None,
+                    "take_id": None,
+                    "take_dir": None,
+                    "t0_monotonic": 0.0,
+                    "last_take_path": result["take_dir"],
+                    "last_video_status": result["video_status"],
+                    "last_message": result["message"],
+                }
+            )
+        return result["take_dir"], result["message"]
+
+    def _finalize_take(
+        self, session, stop_monotonic, actions, start_poses, start_joints, interrupted=False
+    ):
+        """Write a finished take's files, then encode its video. Never raises."""
+        recorder = session["recorder"]
+        take_dir = session["take_dir"]
+        if recorder is not None:
+            recorder.stop()
+        frames = list(recorder.frames) if recorder is not None else []
+        write_error = recorder.write_error if recorder is not None else None
+        dropped_full = recorder.dropped_full if recorder is not None else 0
+        dropped_after_stop = recorder.dropped_after_stop if recorder is not None else 0
+
+        if not frames and not actions:
+            # Nothing at all was captured, so leave no empty take behind and keep
+            # the reply the page has always understood.
+            shutil.rmtree(take_dir, ignore_errors=True)
+            return {"take_dir": None, "video_status": None, "message": "no accepted actions"}
+
+        durations = frame_durations(frames, stop_monotonic)
+        rows = frame_rows(frames, durations, session["t0_monotonic"])
+        if frames:
+            write_frames_csv(take_dir, rows)
+            write_frames_txt(take_dir, [row["index"] for row in rows], durations)
+
+        # The trajectory keeps the format rcm_teaching_playback already reads; only
+        # where it is stored changed.
+        trajectory = {"status": "no_actions", "file": None, "action_count": 0}
+        if actions:
+            trajectory = {
+                "status": "ok",
+                "file": TRAJECTORY_NAME,
+                "action_count": len(actions),
+            }
+            write_trajectory_json(
+                take_dir,
+                {
+                    "format": "rm_rcm_teaching_v2",
+                    "created_utc": session["created_utc"],
+                    "step_angle_deg": math.degrees(self._step_angle),
+                    "step_roll_deg": math.degrees(self._step_roll),
+                    "step_insertion_m": self._step_insertion,
+                    "start_poses": start_poses,
+                    "start_joints": start_joints,
+                    "rcm_points": session.get("rcm_points"),
+                    "rcm_points_stable": session.get("rcm_points_stable", False),
+                    "actions": actions,
+                    "duration_sec": actions[-1]["time_sec"] if actions else 0.0,
+                },
+            )
+
+        if interrupted:
+            video = {
+                "status": "interrupted",
+                "file": None,
+                "frames_kept": bool(frames),
+                "error": "节点在录制结束前退出，未编码；用 rcm_encode_session 补编码",
+            }
+        else:
+            video = self._encode_take(take_dir, frames, rows, write_error)
+            if not frames and actions:
+                video["status"] = "trajectory_only"
+
+        manifest = build_manifest(
+            take_id=session["take_id"],
+            created_utc=session["created_utc"],
+            closed_utc=datetime.now(timezone.utc).isoformat(),
+            t0_monotonic=session["t0_monotonic"],
+            t0_utc=session["t0_utc"],
+            frames=frames,
+            stop_monotonic=stop_monotonic,
+            dropped_full=dropped_full,
+            dropped_after_stop=dropped_after_stop,
+            write_error=write_error,
+            camera={
+                "topic": self._camera_topic,
+                "width": self._camera_width,
+                "height": self._camera_height,
+                "jpeg_quality": self._camera_jpeg_quality,
+                "encode_fps_limit": round(1.0 / self.CAMERA_ENCODE_PERIOD, 3),
+            },
+            video=video,
+            trajectory=trajectory,
+        )
+        write_manifest(take_dir, manifest)
+
+        message = f"已保存 {len(frames)} 帧 / {len(actions)} 个动作 → {take_dir}"
+        if video["status"] == "trajectory_only":
+            message = f"已保存轨迹（{len(actions)} 个动作） → {take_dir}"
+        elif video["status"] != STATUS_OK:
+            message += f"；视频未生成（{video['status']}），原始帧已保留"
+            self.get_logger().error(message)
+        else:
+            self.get_logger().info(
+                f"{message}（PTS 与采集时刻最大偏差 "
+                f"{video.get('pts_max_error_sec')} 秒）"
+            )
+        return {
+            "take_dir": take_dir,
+            "video_status": video["status"],
+            "message": message,
         }
-        temporary = f"{path}.tmp"
-        with open(temporary, "w", encoding="utf-8") as stream:
-            json.dump(document, stream, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
-        return path, f"saved {len(actions)} actions"
+
+    def _encode_take(self, take_dir, frames, rows, write_error):
+        """Encode video.mp4, then fold the real frame timestamps into frames.csv."""
+        if not frames:
+            return {"status": "no_frames", "file": None, "frames_kept": False}
+        if len(frames) < MIN_FRAMES_FOR_VIDEO:
+            return {
+                "status": "too_few_frames",
+                "file": None,
+                "frames_kept": True,
+                "error": f"only {len(frames)} frame(s); no video to encode",
+            }
+        if write_error is not None:
+            # Frames are missing from the middle of the take, so encoding the rest
+            # would silently shorten the video and slide every later frame out of
+            # alignment. Keep the frames and let a human decide.
+            return {
+                "status": "write_error",
+                "file": None,
+                "frames_kept": True,
+                "error": write_error,
+            }
+        ffmpeg = find_ffmpeg()
+        if ffmpeg is None:
+            return {
+                "status": "ffmpeg_missing",
+                "file": None,
+                "frames_kept": True,
+                "error": "ffmpeg 不在 PATH 上；用 rcm_encode_session 补编码",
+            }
+        result = encode_video(take_dir, ffmpeg)
+        video = {
+            "status": result["status"],
+            "file": VIDEO_NAME if result["status"] == STATUS_OK else None,
+            "frames_kept": result["status"] != STATUS_OK,
+            "ffmpeg": result.get("ffmpeg_version"),
+            "frame_count": result.get("frame_count"),
+            "command": result.get("command"),
+            "encode_log": (
+                ENCODE_LOG_NAME if result["status"] != STATUS_OK else None
+            ),
+            "stderr": result.get("stderr"),
+        }
+        if result["status"] != STATUS_OK:
+            return video
+        video["pts_max_error_sec"] = record_encoded_pts(take_dir, rows, result)
+        shutil.rmtree(os.path.join(take_dir, FRAME_DIR_NAME), ignore_errors=True)
+        for name in (CONCAT_NAME, ENCODE_LOG_NAME):
+            try:
+                os.unlink(os.path.join(take_dir, name))
+            except OSError:
+                pass
+        video["frames_removed_after_encode"] = True
+        return video
+
+    def session_state(self):
+        """Recording status for the page, cheap enough to poll once a second."""
+        session = self._session
+        if session["state"] == "recording":
+            recorder = session["recorder"]
+            if recorder is not None:
+                session["frames"] = recorder.count
+                session["frames_dropped"] = recorder.dropped_full
+                session["frame_writer_error"] = recorder.write_error
+                session["elapsed_sec"] = time.monotonic() - session["t0_monotonic"]
+        with self._teach_lock:
+            session["actions"] = len(self._teach_actions)
+        return {
+            key: session[key]
+            for key in (
+                "state",
+                "take_id",
+                "take_dir",
+                "elapsed_sec",
+                "frames",
+                "frames_dropped",
+                "frame_writer_error",
+                "actions",
+                "last_take_path",
+                "last_video_status",
+                "last_message",
+            )
+        }
+
+    def _abort_session(self):
+        """Close a take left open by shutdown: keep everything, skip the encode."""
+        with self._teach_lock:
+            if self._session["state"] != "recording":
+                return
+            self._session["state"] = "finalizing"
+            self._teach_recording = False
+            # Snapshot before detaching the recorder: the finalize below needs it
+            # to collect the frames, and losing it here would throw them away.
+            session = dict(self._session)
+            self._session["recorder"] = None
+            actions = list(self._teach_actions)
+            start_poses = dict(self._teach_start_poses)
+            start_joints = dict(self._teach_start_joints)
+        try:
+            self._finalize_take(
+                session,
+                time.monotonic(),
+                actions,
+                start_poses,
+                start_joints,
+                interrupted=True,
+            )
+        except Exception as error:
+            self.get_logger().error(f"退出时录制收尾失败：{error}")
 
     def teaching_record_action(self, side, target):
         with self._teach_lock:
@@ -674,15 +1156,21 @@ class DualRcmWebTeleop(Node):
             tilt_y = float(body.get("tilt_y", 0.0))
             insertion = float(body.get("insertion", 0.0))
             roll = float(body.get("roll", 0.0))
+            base_x = float(body.get("base_x", tilt_x))
+            base_y = float(body.get("base_y", tilt_y))
+            base_z = float(body.get("base_z", 0.0))
         except (TypeError, ValueError):
             return 400, {"error": "joystick values must be numbers"}
-        if not all(math.isfinite(v) for v in (tilt_x, tilt_y, insertion, roll)):
+        if not all(math.isfinite(v) for v in (tilt_x, tilt_y, insertion, roll, base_x, base_y, base_z)):
             return 400, {"error": "joystick values must be finite"}
         tilt_x = clamp(tilt_x, -1.0, 1.0)
         tilt_y = clamp(tilt_y, -1.0, 1.0)
         insertion = clamp(insertion, -1.0, 1.0)
         roll = clamp(roll, -1.0, 1.0)
-        if max(abs(tilt_x), abs(tilt_y), abs(insertion), abs(roll)) < 0.05:
+        base_x = clamp(base_x, -1.0, 1.0)
+        base_y = clamp(base_y, -1.0, 1.0)
+        base_z = clamp(base_z, -1.0, 1.0)
+        if max(abs(tilt_x), abs(tilt_y), abs(insertion), abs(roll), abs(base_x), abs(base_y), abs(base_z)) < 0.05:
             return 400, {"error": "no joystick input"}
 
         with self._lock:
@@ -711,30 +1199,75 @@ class DualRcmWebTeleop(Node):
                 return 409, {"error": f"当前姿态偏离 RCM 轴线 {rcm_error * 1000:.1f} mm，请先重新标定"}
             initializing = current_radius < 0.02
             multiplier = self._motion_multiplier()
-            if initializing and (abs(tilt_x) >= 0.05 or abs(tilt_y) >= 0.05 or abs(roll) >= 0.05):
-                return 409, {"error": "尖端距 RCM 不足 20 mm，初始化阶段只允许沿器具轴线进退"}
-            if initializing:
-                q_delta = (0.0, 0.0, 0.0, 1.0)
-                target_axis = current_axis
+            control_mode = body.get("control_mode", self._control_mode)
+            if control_mode not in ("rcm", "cartesian"):
+                return 400, {"error": "invalid control mode"}
+            if control_mode == "cartesian":
+                # In Cartesian mode the pad controls base-frame X/Y and the two
+                # insertion buttons control base-frame Z. The resulting point is
+                # projected back onto the RCM ray by reorienting the tool axis.
+                base_delta = (base_x, base_y, base_z)
+                try:
+                    transform = self._tf_buffers[side].lookup_transform(
+                        pose.header.frame_id, self._base_frames[side], rclpy.time.Time()
+                    )
+                except TransformException as error:
+                    return 503, {"error": f"无法获取 {self._base_frames[side]} 到 {pose.header.frame_id} 的坐标变换"}
+                tf_q = transform.transform.rotation
+                delta = rotate_vector((tf_q.x, tf_q.y, tf_q.z, tf_q.w), base_delta)
+                target_position = tuple(
+                    (p.x, p.y, p.z)[i]
+                    + delta[i] * self._step_insertion * multiplier
+                    + current_axis[i] * insertion * self._step_insertion * multiplier
+                    for i in range(3)
+                )
+                target_from_rcm = tuple(
+                    target_position[i] - (rcm.point.x, rcm.point.y, rcm.point.z)[i]
+                    for i in range(3)
+                )
+                radius = math.sqrt(sum(value * value for value in target_from_rcm))
+                if not 1e-4 < radius <= 1.0:
+                    return 400, {"error": "requested tip position is outside the supported range"}
+                target_axis = tuple(value / radius for value in target_from_rcm)
+                dot = clamp(sum(current_axis[i] * target_axis[i] for i in range(3)), -1.0, 1.0)
+                cross = (
+                    current_axis[1] * target_axis[2] - current_axis[2] * target_axis[1],
+                    current_axis[2] * target_axis[0] - current_axis[0] * target_axis[2],
+                    current_axis[0] * target_axis[1] - current_axis[1] * target_axis[0],
+                )
+                if dot < -0.999999:
+                    q_delta = (1.0, 0.0, 0.0, 0.0)
+                else:
+                    q_delta = normalize_quaternion((cross[0], cross[1], cross[2], 1.0 + dot))
+                q_target = multiply_quaternions(q_delta, q_current)
             else:
-                qx = (
-                    math.sin(-tilt_y * self._step_angle * multiplier / 2.0),
-                    0.0,
-                    0.0,
-                    math.cos(tilt_y * self._step_angle * multiplier / 2.0),
-                )
-                qy = (
-                    0.0,
-                    math.sin(tilt_x * self._step_angle * multiplier / 2.0),
-                    0.0,
-                    math.cos(tilt_x * self._step_angle * multiplier / 2.0),
-                )
-                q_delta = multiply_quaternions(qx, qy)
-                target_axis = rotate_vector(q_delta, current_axis)
-            radius = current_radius + insertion * self._step_insertion * multiplier
-            min_radius = 1e-4 if initializing else 0.02
-            if not min_radius < radius <= 1.0:
-                return 400, {"error": "requested insertion is outside the supported range"}
+                if initializing and (abs(tilt_x) >= 0.05 or abs(tilt_y) >= 0.05 or abs(roll) >= 0.05):
+                    return 409, {"error": "尖端距 RCM 不足 20 mm，初始化阶段只允许沿器具轴线进退"}
+                if initializing:
+                    q_delta = (0.0, 0.0, 0.0, 1.0)
+                    target_axis = current_axis
+                else:
+                    qx = (
+                        math.sin(-tilt_y * self._step_angle * multiplier / 2.0),
+                        0.0,
+                        0.0,
+                        math.cos(tilt_y * self._step_angle * multiplier / 2.0),
+                    )
+                    qy = (
+                        0.0,
+                        math.sin(tilt_x * self._step_angle * multiplier / 2.0),
+                        0.0,
+                        math.cos(tilt_x * self._step_angle * multiplier / 2.0),
+                    )
+                    q_delta = multiply_quaternions(qx, qy)
+                    target_axis = rotate_vector(q_delta, current_axis)
+                radius = current_radius + insertion * self._step_insertion * multiplier
+                min_radius = 1e-4 if initializing else 0.02
+                if not initializing and insertion < 0.0 and radius < min_radius:
+                    radius = min_radius
+                if not min_radius <= radius <= 1.0:
+                    return 400, {"error": "requested insertion is outside the supported range"}
+                q_target = multiply_quaternions(q_delta, q_current)
 
             target = PoseStamped()
             target.header = pose.header
@@ -742,7 +1275,6 @@ class DualRcmWebTeleop(Node):
             target.pose.position.x = rcm.point.x + radius * target_axis[0]
             target.pose.position.y = rcm.point.y + radius * target_axis[1]
             target.pose.position.z = rcm.point.z + radius * target_axis[2]
-            q_target = multiply_quaternions(q_delta, q_current)
             q_roll = (
                 0.0,
                 0.0,
@@ -796,10 +1328,12 @@ class DualRcmWebTeleop(Node):
                 self._active_gripper = None
 
     def destroy_node(self):
+        # A take interrupted by Ctrl-C keeps its frames, trajectory and manifest so
+        # it can be finished later; only the encode is skipped.
+        self._abort_session()
         for gripper in self._grippers.values():
             gripper.close()
         return super().destroy_node()
-
 
 def make_handler(node, page):
     class Handler(BaseHTTPRequestHandler):

@@ -32,9 +32,6 @@
     .teaching { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 5px; background: #141d17; }
     .toolbar-group { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
     .teaching-label { color: var(--muted); font-size: 12px; }
-    .teach-button { min-height: 34px; padding: 6px 11px; border: 1px solid #4b6856; border-radius: 5px; background: #243b2c; color: var(--text); }
-    .teach-button.stop { border-color: #79504c; background: #352321; color: #ffe4df; }
-    .teach-button:disabled { opacity: .45; cursor: not-allowed; }
     .teaching-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     .mode-button { min-height: 34px; padding: 6px 11px; border: 1px solid #4b6856; border-radius: 5px; background: #1c2a20; color: var(--muted); }
     .mode-button.active { border-color: #b29a55; background: #514425; color: var(--text); }
@@ -235,9 +232,6 @@
     .teaching-panel { margin-top: 12px; }
     .teaching-panel summary { min-height: 40px !important; }
     .teaching-body { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 10px 10px; }
-    .teach-button { min-height: 32px; padding: 5px 10px; border-color: #3d5b49; border-radius: 4px; background: #20352a; font-size: 11px; }
-    .teach-button:hover:not(:disabled) { background: #294637; }
-    .teach-button.stop { border-color: #704044; background: #342326; color: #edcaca; }
     .teaching-status { min-width: 0; font-size: 10px; }
     footer { margin-top: 10px; color: #73867b; font-size: 10px; }
     @media (max-width: 1280px) {
@@ -294,8 +288,13 @@
       <button id="globalStop" class="global-stop" type="button" disabled title="停止当前正在运动的机械臂">全局停止</button>
       <span id="systemStatus" class="system-status" hidden>双臂状态待同步</span>
     </header>
-    <section class="motion-toolbar" aria-label="运动步长">
-      <span class="motion-title">运动步长</span>
+    <section class="motion-toolbar" aria-label="运动控制">
+      <span class="motion-title">控制模式</span>
+      <div class="mode-options">
+        <button id="rcmMode" class="mode-button active" type="button">RCM 倾转</button>
+        <button id="cartesianMode" class="mode-button" type="button">基座平移</button>
+      </div>
+      <span class="motion-title">步长</span>
       <div class="mode-options">
         <button id="fineMode" class="mode-button active" type="button">精细</button>
         <button id="largeMode" class="mode-button" type="button">大步长</button>
@@ -307,7 +306,7 @@
         <div class="arm-head"><div class="arm-name"><span class="arm-index">01</span><h2>左臂</h2></div><span class="arm-status" id="leftStatus">等待状态</span></div>
         <div class="controls">
           <div>
-            <div class="control-label">器具旋转</div>
+            <div class="control-label" id="leftPadLabel">器具旋转</div>
             <div class="pad-wrap"><div class="pad" id="leftPad" aria-label="左臂旋转摇杆"><div class="knob" id="leftKnob"></div></div><span class="pad-caption">推动摇杆控制器具倾转</span></div>
           </div>
           <div>
@@ -339,8 +338,8 @@
             <h2>实时相机</h2>
           <div class="camera-actions">
             <span id="cameraStatus" class="camera-status">等待 RGB 图像</span>
-            <button id="recordButton" class="record-button" type="button" disabled aria-pressed="false" title="录制当前 RGB 画面并保存为 WebM">
-              <span class="record-dot" aria-hidden="true"></span><span id="recordButtonLabel">录制</span>
+            <button id="recordButton" class="record-button" type="button" aria-pressed="false" title="录制相机画面和机械臂轨迹；没有相机画面时仅保存轨迹">
+              <span class="record-dot" aria-hidden="true"></span><span id="recordButtonLabel">同步录制</span>
             </button>
           </div>
         </div>
@@ -357,7 +356,7 @@
         <div class="arm-head"><div class="arm-name"><span class="arm-index">02</span><h2>右臂</h2></div><span class="arm-status" id="rightStatus">等待状态</span></div>
         <div class="controls">
           <div>
-            <div class="control-label">器具旋转</div>
+            <div class="control-label" id="rightPadLabel">器具旋转</div>
             <div class="pad-wrap"><div class="pad" id="rightPad" aria-label="右臂旋转摇杆"><div class="knob" id="rightKnob"></div></div><span class="pad-caption">推动摇杆控制器具倾转</span></div>
           </div>
           <div>
@@ -386,11 +385,9 @@
       </section>
     </div>
     <details class="teaching-panel">
-      <summary><span>双臂轨迹记录</span><span id="teachSummary" class="teach-summary">未记录</span></summary>
+      <summary><span>同步录制（画面 + 轨迹）</span><span id="teachSummary" class="teach-summary">未记录</span></summary>
       <div class="teaching-body">
-        <button id="teachStart" class="teach-button" type="button">开始记录</button>
-        <button id="teachStop" class="teach-button stop" type="button" disabled>停止并保存</button>
-        <span id="teachStatus" class="teaching-status">记录已接受的左右臂目标位姿</span>
+        <span id="teachStatus" class="teaching-status">用相机面板的「同步录制」按钮开始；画面与轨迹共用同一时间基准，逐帧时间戳保存在 frames.csv</span>
       </div>
     </details>
     <footer>一次只执行一侧的步进命令；全局停止发送现有软件停止请求，不替代控制柜急停。</footer>
@@ -407,17 +404,11 @@
     const cameraImage = document.getElementById('cameraImage');
     const recordButton = document.getElementById('recordButton');
     const recordButtonLabel = document.getElementById('recordButtonLabel');
-    let mediaRecorder = null;
-    let recordingChunks = [];
-    let recordingCanvas = null;
-    let recordingContext = null;
-    let recordingStream = null;
-    let recordingFrame = null;
-    const teachStart = document.getElementById('teachStart');
-    const teachStop = document.getElementById('teachStop');
     const teachStatus = document.getElementById('teachStatus');
     const fineMode = document.getElementById('fineMode');
     const largeMode = document.getElementById('largeMode');
+    const rcmMode = document.getElementById('rcmMode');
+    const cartesianMode = document.getElementById('cartesianMode');
     const motionModeStatus = document.getElementById('motionModeStatus');
     const globalStop = document.getElementById('globalStop');
     const teachSummary = document.getElementById('teachSummary');
@@ -440,112 +431,43 @@
     }
     fineMode.addEventListener('click', () => setMotionMode('fine'));
     largeMode.addEventListener('click', () => setMotionMode('large'));
+    rcmMode.addEventListener('click', () => setMotionMode('rcm'));
+    cartesianMode.addEventListener('click', () => setMotionMode('cartesian'));
 
-    function setRecordButton(recording, label = recording ? '停止并保存' : '录制') {
+    function sessionState() {
+      return state?.session?.state || 'idle';
+    }
+
+    // One button drives both recordings: the server records the camera topic and
+    // the accepted actions against the same clock, so there is nothing to start
+    // twice and nothing to line up afterwards.
+    async function toggleSession() {
+      const busy = sessionState();
+      recordButton.disabled = true;
+      try {
+        if (busy === 'recording') {
+          setRecordButton(false, '正在保存…');
+          const result = await post('/api/teaching/stop', {});
+          teachStatus.textContent = result.path ? `已保存：${result.path}` : result.message;
+        } else if (busy === 'idle') {
+          await post('/api/teaching/start', {});
+          teachStatus.textContent = '正在同步录制画面与动作轨迹…';
+        }
+      } catch (error) {
+        teachStatus.textContent = `录制失败：${error.message}`;
+        setRecordButton(busy === 'recording');
+      } finally {
+        await poll();
+      }
+    }
+
+    function setRecordButton(recording, label = recording ? '停止并保存' : '同步录制') {
       recordButton.classList.toggle('recording', recording);
       recordButton.setAttribute('aria-pressed', String(recording));
       recordButtonLabel.textContent = label;
     }
 
-    function saveRecording() {
-      const blob = new Blob(recordingChunks, { type: mediaRecorder?.mimeType || 'video/webm' });
-      recordingChunks = [];
-      if (blob.size) {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        link.href = url;
-        link.download = `rgb-recording-${timestamp}.webm`;
-        link.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }
-      recordingStream?.getTracks().forEach(track => track.stop());
-      recordingStream = null;
-      mediaRecorder = null;
-      setRecordButton(false);
-      recordButton.disabled = !state?.camera?.available || !recordingSupported();
-      document.getElementById('cameraStatus').textContent = blob.size ? '视频已保存' : '没有录到视频帧';
-    }
-
-    function recordingSupported() {
-      return Boolean(window.MediaRecorder && HTMLCanvasElement.prototype.captureStream);
-    }
-
-    function toggleRecording() {
-      if (mediaRecorder?.state === 'recording') {
-        setRecordButton(false, '正在保存…');
-        recordButton.disabled = true;
-        mediaRecorder.stop();
-        return;
-      }
-      if (!state?.camera?.available || !cameraImage.complete || !cameraImage.naturalWidth) return;
-      if (!recordingSupported()) {
-        document.getElementById('cameraStatus').textContent = '当前浏览器不支持录制';
-        return;
-      }
-
-      recordingCanvas = document.createElement('canvas');
-      recordingCanvas.width = cameraImage.naturalWidth;
-      recordingCanvas.height = cameraImage.naturalHeight;
-      recordingContext = recordingCanvas.getContext('2d');
-      recordingContext.drawImage(cameraImage, 0, 0, recordingCanvas.width, recordingCanvas.height);
-      recordingStream = recordingCanvas.captureStream(15);
-      const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-        .find(type => MediaRecorder.isTypeSupported(type));
-      try {
-        mediaRecorder = new MediaRecorder(recordingStream, mimeType ? { mimeType } : {});
-      } catch (error) {
-        recordingStream.getTracks().forEach(track => track.stop());
-        recordingStream = null;
-        document.getElementById('cameraStatus').textContent = `无法启动录制：${error.message}`;
-        return;
-      }
-      recordingChunks = [];
-      mediaRecorder.addEventListener('dataavailable', event => {
-        if (event.data.size) recordingChunks.push(event.data);
-      });
-      mediaRecorder.addEventListener('stop', saveRecording, { once: true });
-      mediaRecorder.addEventListener('error', () => {
-        document.getElementById('cameraStatus').textContent = '录制失败';
-      }, { once: true });
-      mediaRecorder.start(1000);
-      setRecordButton(true);
-      recordButton.disabled = false;
-      recordingFrame = window.setInterval(() => {
-        if (mediaRecorder?.state === 'recording' && cameraImage.complete) {
-          recordingContext.drawImage(cameraImage, 0, 0, recordingCanvas.width, recordingCanvas.height);
-        }
-      }, 1000 / 15);
-      mediaRecorder.addEventListener('stop', () => {
-        window.clearInterval(recordingFrame);
-        recordingFrame = null;
-      }, { once: true });
-      document.getElementById('cameraStatus').textContent = '正在录制 RGB';
-    }
-
-    recordButton.addEventListener('click', toggleRecording);
-
-    async function startTeaching() {
-      try {
-        await post('/api/teaching/start', {});
-        teachStatus.textContent = '正在记录：0 个已接受动作';
-      } catch (error) {
-        teachStatus.textContent = `开始记录失败：${error.message}`;
-      }
-    }
-
-    async function stopTeaching() {
-      teachStop.disabled = true;
-      try {
-        const result = await post('/api/teaching/stop', {});
-        teachStatus.textContent = `已保存 ${result.message}：${result.path}`;
-      } catch (error) {
-        teachStatus.textContent = `保存失败：${error.message}`;
-      }
-    }
-
-    teachStart.addEventListener('click', startTeaching);
-    teachStop.addEventListener('click', stopTeaching);
+    recordButton.addEventListener('click', toggleSession);
 
     cameraImage.addEventListener('error', () => {
       window.setTimeout(() => {
@@ -668,7 +590,10 @@
           tilt_x: controller.joystick.active ? controller.joystick.x : 0,
           tilt_y: controller.joystick.active ? controller.joystick.y : 0,
           insertion: controller.insertion,
-          roll: controller.roll
+          roll: controller.roll,
+          base_x: controller.joystick.active ? controller.joystick.x : 0,
+          base_y: controller.joystick.active ? controller.joystick.y : 0,
+          base_z: controller.insertion
         });
         controller.waiting = true;
         controller.sawBusy = false;
@@ -711,28 +636,64 @@
         cameraGlobalStatus.classList.toggle('online', camera.available);
         cameraGlobalStatus.innerHTML = `<i class="status-light"></i>相机 · ${camera.available ? '在线' : '等待图像'}`;
         cameraStatus.textContent = camera.available
-          ? `${camera.width} × ${camera.height} · 在线`
+          ? `${camera.width} × ${camera.height} · ${camera.overlay_active ? '感知叠加' : '原始画面'}`
           : '等待 RGB 图像';
         cameraStatus.classList.toggle('online', camera.available);
         document.getElementById('cameraImage').classList.toggle('visible', camera.available);
         document.getElementById('cameraPlaceholder').hidden = camera.available;
-        document.getElementById('cameraTopic').textContent = camera.topic;
-        recordButton.disabled = !camera.available || !recordingSupported() ||
-          recordButtonLabel.textContent === '正在保存…';
+        document.getElementById('cameraTopic').textContent = camera.display_topic || camera.topic;
+        const session = state.session || {};
+        const sessionStateName = session.state || 'idle';
+        // Starting needs a live picture; a running take may always be stopped,
+        // including while the server is still encoding the previous one.
+        recordButton.disabled = sessionStateName === 'finalizing';
+        setRecordButton(sessionStateName === 'recording',
+          sessionStateName === 'finalizing' ? '正在保存…' : undefined);
         const modeName = state.mode === 'real' ? '真机' : '仿真';
         const largeMotion = state.motion_mode === 'large';
+        const cartesianMotion = state.control_mode === 'cartesian';
+        document.body.classList.toggle('cartesian-mode', cartesianMotion);
         fineMode.classList.toggle('active', !largeMotion);
         largeMode.classList.toggle('active', largeMotion);
-        motionModeStatus.textContent = `${largeMotion ? '大步长' : '精细调整'}：倾转 ${state.step_angle_deg}° / 滚转 ${state.step_roll_deg}° / 进退 ${state.step_insertion_mm} mm`;
-        const teaching = state.teaching || {};
-        teachStart.disabled = Boolean(teaching.recording);
-        teachStop.disabled = !teaching.recording;
-        if (teaching.recording) {
-          teachStatus.textContent = `正在记录：${teaching.action_count} 个动作 · ${teaching.elapsed_sec.toFixed(1)} 秒`;
+        cartesianMode.classList.toggle('active', cartesianMotion);
+        rcmMode.classList.toggle('active', !cartesianMotion);
+        motionModeStatus.textContent = cartesianMotion
+          ? `基座坐标平移：左右/上下/前后各 ${state.step_translation_mm} mm`
+          : `${largeMotion ? '大步长' : '精细调整'}：倾转 ${state.step_angle_deg}° / 滚转 ${state.step_roll_deg}° / 进退 ${state.step_insertion_mm} mm`;
+        for (const side of sides) {
+          document.getElementById(`${side}PadLabel`).textContent = cartesianMotion ? '基座坐标前后 / 左右' : '器具旋转';
+          document.getElementById(`${side}Pad`).parentElement.querySelector('.pad-caption').textContent = cartesianMotion
+            ? '左右推动 X，前后推动 Y' : '推动摇杆控制器具倾转';
+          document.getElementById(`${side}Advance`).innerHTML = cartesianMotion
+            ? '<span>向上平移<small>基座坐标 +Z</small></span><span class="symbol">＋</span>'
+            : '<span>向前插入<small>沿器具轴线</small></span><span class="symbol">＋</span>';
+          document.getElementById(`${side}Retract`).innerHTML = cartesianMotion
+            ? '<span>向下平移<small>基座坐标 −Z</small></span><span class="symbol">－</span>'
+            : '<span>向后退出<small>沿器具轴线</small></span><span class="symbol">－</span>';
         }
-        teachSummary.textContent = teaching.recording
-          ? `${teaching.action_count} 项 · 记录中`
-          : teaching.action_count ? `已记录 ${teaching.action_count} 项` : '未记录';
+        if (sessionStateName === 'recording') {
+          const dropped = session.frames_dropped
+            ? ` · 丢帧 ${session.frames_dropped}` : '';
+          const broken = session.frame_writer_error ? ' · 写盘出错' : '';
+          teachStatus.textContent = camera.available
+            ? `正在同步录制：${session.frames ?? 0} 帧 · ${session.actions ?? 0} 个动作 · ` +
+              `${(session.elapsed_sec ?? 0).toFixed(1)} 秒${dropped}${broken}`
+            : `正在录制轨迹：${session.actions ?? 0} 个动作 · ${(session.elapsed_sec ?? 0).toFixed(1)} 秒`;
+          teachSummary.textContent = `录制中 · ${session.frames ?? 0} 帧 / ${session.actions ?? 0} 动作`;
+        } else if (sessionStateName === 'finalizing') {
+          teachStatus.textContent = '正在保存录制内容（保持页面打开）…';
+          teachSummary.textContent = '正在保存';
+        } else if (session.last_take_path) {
+          teachStatus.textContent = `${session.last_message || '已保存'}`;
+          teachSummary.textContent = session.last_video_status === 'ok'
+            ? '上次：已保存'
+            : session.last_video_status === 'trajectory_only'
+              ? '上次：仅保存轨迹'
+              : `上次：视频未生成（${session.last_video_status || '未知'}）`;
+        } else if (session.last_message) {
+          teachStatus.textContent = session.last_message;
+          teachSummary.textContent = '未记录';
+        }
         document.getElementById('mode').textContent = `RM65-6FB ${modeName}双臂控制`;
         const systemStatus = document.getElementById('systemStatus');
         systemStatus.textContent = state.locked_by
@@ -756,7 +717,9 @@
             : '尖端：等待状态';
           document.getElementById(`${side}Depth`).textContent = arm.ready
             ? `距 RCM：${(arm.tip_to_rcm_m * 1000).toFixed(1)} mm${arm.rcm_initializing ? ' · 仅轴向' : ''}` : '距 RCM：--';
-          document.getElementById(`${side}Step`).textContent = `步长：倾转 ${state.step_angle_deg}° / 第6轴 ${state.step_roll_deg}° / ${state.step_insertion_mm} mm`;
+          document.getElementById(`${side}Step`).textContent = cartesianMotion
+            ? `步长：基座平移 ${state.step_translation_mm} mm`
+            : `步长：倾转 ${state.step_angle_deg}° / 第6轴 ${state.step_roll_deg}° / ${state.step_insertion_mm} mm`;
           const gripperControl = gripperState[side];
           const gripperBlocked = !arm.gripper_ready || Boolean(state.locked_by) || Boolean(state.gripper_busy) || arm.busy ||
             gripperControl.busy;
@@ -774,7 +737,10 @@
           const motionLocked = Boolean(state.locked_by || state.gripper_busy);
           document.getElementById(`${side}Advance`).disabled = !arm.ready || motionLocked;
           const initializing = Boolean(arm.rcm_initializing);
-          const atRetractLimit = initializing && arm.tip_to_rcm_m <= state.step_insertion_mm / 1000 + 1e-4;
+          const stepMeters = state.step_insertion_mm / 1000;
+          const atRetractLimit = initializing
+            ? arm.tip_to_rcm_m <= stepMeters + 1e-4
+            : arm.tip_to_rcm_m <= 0.02 + 1e-4;
           document.getElementById(`${side}Retract`).disabled = !arm.ready || motionLocked || atRetractLimit;
           document.getElementById(`${side}RollMinus`).disabled = !arm.ready || motionLocked || initializing;
           document.getElementById(`${side}RollPlus`).disabled = !arm.ready || motionLocked || initializing;

@@ -2,6 +2,8 @@
 
 面向 RealMan RM65-6FB 机械臂、RealSense 相机、RCM 约束运动和具身微创手术（MIS）任务实验的 ROS 2 Humble 工作空间。项目基于 Ubuntu 22.04 开发。英文版请见 [README.md](README.md).
 
+`rm_rcm_web_teleop` 和 `mis_lesion_task` 中的项目原创代码采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可。商业使用这些原创贡献前，须向相应版权持有人另行取得许可。该许可证允许其列明的教育机构和公共研究机构等非商业用途，且不因资金来源而改变。带有独立许可声明的第三方组件和软件包不在根目录许可证范围内，继续遵循各自条款；例如 `mis_perception` 保留 MIT 许可，RealMan/MoveIt 组件保留上游声明和软件包许可。根目录许可证不会重新授权这些作品。
+
 > **复现范围：** 本仓库包含 ROS 2 驱动、Gazebo/MoveIt 仿真、双臂 RCM 遥操作、RGB-D 感知和任务状态机。没有实体机械臂、相机或夹爪时，可以先体验仿真、感知和网页界面。实机实验需要相应硬件、设备专属标定、对应的 phantom/材料，并确保硬件急停触手可及。仓库未提供可直接下载的训练模型或完整实验数据集。
 
 ## 0. 环境要求
@@ -67,11 +69,11 @@ source install/setup.bash
 colcon build
 ```
 
-如果只想编译感知、任务执行或遥操作与 bringup 相关包：
+如果只想编译感知、病灶任务或遥操作与 bringup 相关包：
 
 ```bash
 colcon build --packages-up-to mis_perception
-colcon build --packages-up-to mis_task_manager
+colcon build --packages-up-to mis_lesion_task
 colcon build --packages-select rm_rcm_web_teleop rm_bringup
 ```
 
@@ -156,6 +158,48 @@ ros2 topic echo --once /camera/camera/color/camera_info
 
 如果没有图像流，不要启动感知或启用机械臂运动。先按 WSL2/USB 说明检查当前系统能否识别设备。
 
+### USB 内窥镜相机
+
+已验证的 USB 内窥镜使用 `/dev/video0`，可稳定运行在 `800x600`、`30 FPS`、`MJPG`。它只提供彩色图像，不提供深度图像。先编译并加载工作空间：
+
+```bash
+colcon build --packages-select rm_rcm_web_teleop mis_perception
+source install/setup.bash
+```
+
+启动内窥镜 ROS 节点：
+
+```bash
+ros2 launch rm_rcm_web_teleop endoscope_camera.launch.py
+```
+
+节点使用与 RealSense 彩色流相同的话题：
+
+```text
+/camera/camera/color/image_raw
+/camera/camera/color/camera_info
+```
+
+因此网页遥操作和图像显示可以继续使用默认接口。启动纯 RGB 感知：
+
+```bash
+ros2 launch mis_perception perception.launch.py \
+  rgb_only:=true \
+  color_topic:=/camera/camera/color/image_raw \
+  material_profile:=painted \
+  lesion_profile:=material
+```
+
+纯 RGB 感知可以发布 mask、overlay、类别和病灶像素坐标，但不会提供深度、相机 XYZ、世界坐标或障碍物三维几何。因此依赖深度的三维定位、障碍物几何和任务执行安全检查不能直接使用内窥镜替代 D405。启动节点后可检查：
+
+```bash
+ros2 topic hz /camera/camera/color/image_raw
+ros2 topic hz /perception/overlay
+ros2 topic echo --once /perception/scene
+```
+
+针对内窥镜较暗、较硬的光照，另外提供了 `material_profile:=endoscope`、`endoscope-bright`、`endoscope-dark`、`endoscope-deep` 四个材质 profile，各自带有独立的病灶穹顶圆心检测。在 D405 且有有效深度时，节点还可以按深度层精修 mask、对多帧深度做中值融合、拟合病灶局部坐标系并给出切割规划、改用 `models/best.pt` 的 YOLO 检测结果，以及用投影的 STL 约束分割范围。除病灶局部坐标系外这些默认关闭；病灶局部坐标系无深度时会自动跳过，且有独立限频。参数与取舍见 [`src/ros2_rm_robot/mis_perception/README.md`](src/ros2_rm_robot/mis_perception/README.md)。特别注意多帧深度融合会让测量结果滞后于彩色帧，在消费融合值时请保持模体静止。
+
 ### SCS215 夹爪
 
 双臂网页遥操作程序通过 USB 直接控制 SCS215 舵机，不会启动舵机 ROS 节点，也不会发布舵机 topic。安装 SDK：
@@ -224,7 +268,48 @@ ros2 launch rm_rcm_web_teleop web_teleop.launch.py use_sim_time:=false
 ros2 launch rm_rcm_web_teleop dual_web_teleop.launch.py
 ```
 
+此命令默认同时启动感知节点，处理 `camera_topic` 指定的相机图像，并在网页显示识别叠加结果，无需另开感知终端。默认使用纯 RGB 模式，兼容 USB 内窥镜，不等待深度或相机内参；此模式不输出三维定位。页面会标明“感知叠加”或“原始画面”，感知断流超过 1 秒后收到原始帧时自动回退。相机驱动仍需提前启动。
+
+若已单独运行感知，追加 `start_perception:=false`，避免重复启动；若使用 D405 默认深度和内参话题并需要三维感知，追加 `perception_rgb_only:=false`。识别配置可通过 `material_profile:=painted lesion_profile:=material` 调整。追加 `camera_overlay_enabled:=false` 可关闭叠加和默认的感知启动。
+
 打开 `http://127.0.0.1:8765`。界面支持倾转、插入/回撤、双臂模式下的轴向旋转、夹爪控制和示教录制。双臂模式还支持 RGB 视频流和录制。只有在可信网络中才使用 `host:=0.0.0.0` 开放局域网访问。网页停止按钮发出的是软件停止请求，不能替代控制器急停。步长、标定、示教和回放细节见[遥操作指南](src/ros2_rm_robot/rm_rcm_web_teleop/README.md)。
+
+新录制会保存左右臂各自的 RCM 点。调整 RCM 后，可按当前 RCM 回放相对轨迹：
+
+```bash
+ros2 run rm_rcm_web_teleop rcm_teaching_playback --ros-args \
+  -p file:=/path/to/trajectory.json -p relative_rcm:=true
+```
+
+每只臂分别按“录制位置 − 录制 RCM + 当前 RCM”平移轨迹目标，保留姿态、夹爪动作和时间顺序。相对模式跳过普通起始位姿恢复，先完成轴向准备，再从每只臂首个插入深度超过 20 mm 的记录目标开始回放。默认仍为原有绝对回放，包括恢复录制起始关节角。旧文件缺少 RCM 元数据时需重新录制才能使用相对模式；录制期间和单次回放期间 RCM 必须固定，且位姿与 RCM 坐标系一致。双臂独立平移不会保持双臂之间的相对距离。
+
+轴向准备按左臂、右臂顺序执行，仅处理轨迹中有运动目标的臂：保持当前器械姿态，每步最多插入 5 mm，通过现有 RCM 规划接口朝距 RCM 21 mm 的深度准备（留出边界余量，实际深度达到 20.5 mm 即可结束）。这不是在当前深度上额外插入 20 mm；已经满足准备深度的臂不再插入。每步等待运动结束后的新位姿，若状态过期、插入无进展或准备超时则中止；总准备超时沿用 `start_pose_timeout_sec`。准备动作会实际增加插入深度，启动前需确认该方向和深度允许运动。
+
+每臂仅跳过开头深度不超过 20 mm 的运动目标，保留夹爪动作及剩余动作的原始时间戳和全局顺序。没有合格运动起点时，在发送准备运动前报错。开始回放后出现的浅插入目标不会被自动跳过，仍由控制器约束检查决定是否执行。
+
+相对回放的所有运动目标（包括轴向准备和第一个记录目标）均通过现有 RCM 规划与检查，不再调用普通 MoveIt 起始位姿恢复。开始前应让双臂处于满足当前 RCM 约束的状态；轴向准备仅解决初始化深度，不保证首个记录目标可达。若目标无法规划，不会回退到普通起始位姿恢复。回放期间发现 RCM 变化或状态过期会中止并请求软件停止。
+
+回放运动通过独立的 `rcm_demo/playback_target` / `playback_result` 接口按请求编号确认结果；规划失败、执行失败或请求被拒绝时立即终止后续流程，不再只凭 busy/idle 判断成功。RCM 状态默认允许最多 3 秒的短暂 DDS 回调延迟，真正超过 `rcm_stale_timeout_sec` 才判定过期。该接口要求完整路径，不执行部分轴向路径，也不会裁剪超限的插入目标。单个轨迹目标、夹爪指令或续接动作失败时只记录错误并跳过该动作，另一只臂继续执行自己的后续动作；系统级故障仍会终止整体流程。更新后需要重新构建 `rm_moveit2` 和 `rm_rcm_web_teleop`，并手动重启左右臂的 `rm65_rcm_demo` 控制器；只重新启动回放程序不足以启用新接口。
+
+路径全部规划失败时，控制器会对直达路径中断附近的估计路点及最终目标输出 IK、关节限位、状态有效性和碰撞对象诊断。这些诊断只计算、不执行运动。估计路点不等于精确失败点；单点 IK 成功也不表示整段路径可达。未能连接状态有效性服务时会明确报告，不会把未检查当作无碰撞。
+
+可选的回放后夹取与回撤序列（默认关闭，绝对与相对模式均支持）：
+
+```bash
+ros2 run rm_rcm_web_teleop rcm_teaching_playback --ros-args \
+  -p file:=/path/to/approach/trajectory.json \
+  -p relative_rcm:=true -p post_replay_sequence:=true
+```
+
+绝对回放时改用 `-p relative_rcm:=false`（或省略该参数），仍设置 `-p post_replay_sequence:=true`。绝对模式保留起始关节恢复和原始绝对目标，不执行相对模式的轴向准备或起点筛选。续接动作使用当前控制器 RCM 和回放结束时的实测位置；不要求轨迹包含录制 RCM 元数据，但当前 RCM 必须与绝对轨迹结束目标一致。程序不会在启动前预检查舵机是否连接，只会按序发送打开、闭合指令；如果发送时发现舵机未连接或通信失败，当前动作会失败并停止后续动作。回放及续接期间监测 RCM 是否变化。
+
+此模式适用于录制的“双臂接近目标”轨迹，文件必须包含双臂运动，且结束目标满足 RCM、插入深度超过 20 mm。回放中的每个运动目标都需通过新位姿反馈确认到达（位置 1 mm、姿态 0.5 度容差），完成后保存两臂的实测结束位姿，继续依次执行：
+
+1. 左臂打开夹爪，沿器械轴向前进 5 mm，闭合；随后保持位姿和夹爪状态。
+2. 右臂执行“打开、轴向前进 5 mm、闭合”，总共 3 次，累计前进 15 mm。
+3. 左臂回撤到保存的结束位姿；右臂按最多 5 mm 一步回撤到保存的结束位姿。回撤期间两臂夹爪始终保持闭合。
+
+所有机械臂运动仍使用 RCM 规划。启用此模式后，夹爪动作需要舵机位置到达配置目标的 ±5 编码单位且运动标志停止；`gripper_timeout_sec` 默认 10 秒。位置确认不代表夹持力或组织状态检测。运动、夹爪反馈失败或收到网页停止请求时，停止后续动作并请求机械臂停止，不自动继续回撤或打开夹爪。成功或异常退出时仅关闭串口连接，不关闭舵机力矩，以保留当时夹爪状态；操作人员需负责后续释放和力矩管理。默认普通回放仍保留原有退出清理方式。
 
 ### Codex Agent 模式
 
@@ -282,28 +367,29 @@ ros2 launch rm_bringup rm_65_dual_bringup.launch.py
 
 `rm_example` 提供 `rm_65_dual_movej` 关节目标示例和 `rm_65_dual_pose` 笛卡尔位姿示例。发送运动命令前确认目标值、单位和碰撞间隙。这些命令分别向两侧发送目标，不保证同步运动。
 
-### 感知和任务执行
+### 感知和病灶任务
 
-先启动相机和双臂 RCM，再通过以下命令一起启动感知、任务执行和面板：
-
-```bash
-ros2 launch mis_task_manager task_execution.launch.py
-```
-
-默认参数为 `motion_enabled:=false` 和 `dry_run:=true`。检查感知、标定、坐标系和工作空间后，如需实机执行，再显式开启运动：
+感知和病灶任务是两个独立程序，各自有 launch 文件。双臂网页遥控器默认已启动纯 RGB 感知，不要重复启动。若需要单独启动下面的 RGB-D 感知，应为遥控器设置 `start_perception:=false`；先启动相机和双臂 RCM，再启动感知：
 
 ```bash
-ros2 launch mis_task_manager task_execution.launch.py \
-  motion_enabled:=true dry_run:=false \
-  target_frame:=world \
-  camera_extrinsics_file:=/absolute/path/to/FDU-Embodied-MIS/data/calibration/robot_checkerboard.json \
-  camera_extrinsics_arm:=left \
-  lesion_profile:=painted
+ros2 launch mis_perception perception.launch.py
 ```
 
-如果已经有有效的相机到 `world` TF，可省略外参参数。打开 `http://127.0.0.1:8780` 查看系统就绪状态和任务状态。**Start** 按钮每个进程只启动一个任务。**Emergency Stop** 按钮发送软件停止命令，不能代替实体急停。
+感知发布 `/perception/overlay` 和 `/perception/scene`。病灶任务**不消费**这两路数据，监控页面把它们显示出来，是当作术野的实时画面。
 
-当前任务执行器会执行短程、受 RCM 约束的视觉伺服动作，移动到相对于物体的若干路径点。它尚未实现组织暴露、沿边界切割、抓取或病灶取出。启用运动前请阅读[任务管理器说明](src/ros2_rm_robot/mis_task_manager/README.md)和[感知说明](src/ros2_rm_robot/mis_perception/README.md)。
+病灶任务在 `mis_lesion_task` 里：先手扶标定病灶位置，再按标定结果执行固定的夹取剪除序列——位置来自标定，不来自视觉。运行前请读[病灶任务说明](src/ros2_rm_robot/mis_lesion_task/README.md)。
+
+```bash
+ros2 run mis_lesion_task lesion_calibrate                  # 标定病灶
+ros2 run mis_lesion_task lesion_autocut                    # dry run：打印航点表，不动机器人
+ros2 launch mis_lesion_task lesion_task.launch.py          # 标定之后，执行任务就这一条
+```
+
+最后一个命令同时起任务程序和监控页面（http://127.0.0.1:8780）：任务程序打印航点表、预检一遍活动臂，然后停在「等开始」，由页面上的 **开始任务** 按钮触发。两个进程分开是故意的——页面是 HTTP 服务，手术序列不能住在里面，否则浏览器断连或页面崩溃会把运动一起带走。
+
+监控页面显示感知叠加画面、两臂 RCM 状态、夹爪端口和任务进度。**开始任务** 只是请求已经在跑的任务程序开始执行：该程序会重新检查一遍机器人，不满足条件就带着原因拒绝，页面显示的就是它给出的原因。**急停** 会本地锁存，并向两臂下发 RCM 停止、驱动停止和硬件急停命令。它停的是软件运动，不是伺服使能：实跑时必须有人守在实体急停按钮旁。
+
+监控页面**从不打开夹爪串口**。串口只有任务程序一个主人，页面显示的舵机状态是任务程序上报的——第二个进程去读同一个 tty，可能把一条 `WritePos` 悄悄吞掉。
 
 ### 故障排查
 
@@ -312,14 +398,15 @@ ros2 launch mis_task_manager task_execution.launch.py \
 - 找不到 `libapi_cpp.so` 或 `libRM_Service.so`：确认从 `src/ros2_rm_robot/rm_driver/lib` 目录执行了库安装，并且 `sudo ldconfig` 已完成。可用 `ldconfig -p | grep -E 'libapi_cpp|libRM_Service'` 检查。
 - 相机节点已启动但没有图像：检查 USB 3 连接、`lsusb`/`rs-enumerate-devices` 结果，以及是否有其他程序正在占用相机。尝试降低分辨率或帧率。
 - 感知发布了 mask 但没有世界坐标：检查 `target_frame:=world`、相机光学坐标系的 TF，或提供通过 `--base-frame world` 标定的棋盘格外参。
-- 任务面板的 Start 按钮不可用：检查 `/perception/scene` 是否新鲜并包含有效目标、两侧机械臂是否 RCM ready，以及 MoveIt 是否确认了当前障碍物版本。先用默认 `motion_enabled:=false dry_run:=true` 模式验证。
+- 病灶监控页面的「开始任务」按钮不可用：任务是没在跑、还是没准备好，页面上会写明原因。常见的是 `data/calibration/lesion_target.json` 不存在、实测 RCM 点与标定时记录的相差过大、或者航点超出了机械臂可达范围。同一份原因 `lesion_autocut` 启动时也会打印一遍。
+- `lesion_task.launch.py` 起来之后页面显示「任务程序未运行」：任务程序在启动阶段就退出了，原因打在它的终端输出里。最常见的是还没跑 `lesion_calibrate`，读不到标定文件。
 - 网页可以打开但夹爪不动：检查 `/dev/serial/by-id/`、`scs215.yaml` 中的端口/ID/波特率/电源，并确认 SDK 安装在 `/usr/bin/python3` 对应的 Python 环境中。夹爪没有力反馈。
 
 ### 推荐复现顺序
 
 1. 启动 RM65 Gazebo RCM 仿真，确认 RViz、MoveIt 和网页遥操作可用。
 2. 启动 RealSense（或等效的录制/回放图像源），运行 `mis_perception`，检查 `/perception/overlay`、mask 和 `/perception/scene`。
-3. 使用 `task_execution.launch.py` 的默认 dry-run 参数检查状态机和面板，然后再检查标定、碰撞盒和 RCM 状态。
+3. 先跑不带 `--run` 的 `lesion_autocut` 打印航点表并人工核对，再用 `lesion_task.launch.py` 启动任务程序和页面，确认页面给出的预检结果与命令行一致。
 4. 最后连接实体机械臂。低速检查单臂 RCM、双臂 RCM、相机外参和夹爪。进行任何实机运动前，确保实体急停触手可及。
 
 ### 仿真和 TCP 参考

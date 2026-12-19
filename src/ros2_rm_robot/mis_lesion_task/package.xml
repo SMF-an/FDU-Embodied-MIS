@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>mis_lesion_task</name>
+  <version>0.1.0</version>
+  <description>Lesion marking and scripted RCM dissection for the dual-arm MIS setup.</description>
+  <maintainer email="rm@todo.todo">FDU Embodied MIS</maintainer>
+  <license>PolyForm-Noncommercial-1.0.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <!-- The dashboard encodes the /perception/overlay stream for the browser. -->
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <!-- For the raw GetParameters client that reads max_rcm_rotation_deg and
+       max_rcm_insertion_m from each arm's rcm_demo node. rclpy has no
+       parameter_client module in Humble. -->
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <!-- PerceptionScene and Stop. The dashboard shows the segmentation results but
+       the task itself does not consume them. -->
+  <exec_depend>rm_ros_interfaces</exec_depend>
+  <!-- For ServoController, which drives the SCS215 grippers over the serial
+       port. The SDK itself (ftservo-python-sdk) is installed out of band; see
+       the note in README.md. -->
+  <exec_depend>rm_rcm_web_teleop</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

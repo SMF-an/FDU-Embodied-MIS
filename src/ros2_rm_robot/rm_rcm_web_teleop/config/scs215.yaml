@@ -4,7 +4,7 @@ servos:
     servo_id: 1
     baud_rate: 1000000
     open_position: 762
-    close_position: 806
+    close_position: 850
     min_position: 20
     max_position: 1003
     speed: 50
@@ -12,8 +12,8 @@ servos:
     port: "/dev/ttyACM0"
     servo_id: 1
     baud_rate: 1000000
-    open_position: 380
-    close_position: 260
+    open_position: 450
+    close_position: 180
     min_position: 20
     max_position: 1003
     speed: 50

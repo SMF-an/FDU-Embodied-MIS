@@ -2,6 +2,8 @@
 
 ROS 2 Humble workspace for RealMan RM65-6FB arms, RealSense cameras, RCM-constrained motion, and embodied minimally invasive surgery (MIS) task experiments. The project is developed on Ubuntu 22.04. See the [Chinese version](README_CN.md).
 
+Original project code in `rm_rcm_web_teleop` and `mis_lesion_task` is licensed under [PolyForm Noncommercial 1.0.0](LICENSE). Commercial use of those contributions requires separate permission from the relevant copyright holder. The license permits specified noncommercial uses by educational and public research institutions regardless of funding source. Third-party components and packages with their own license declarations are excluded and remain under their respective terms; in particular, `mis_perception` retains its MIT license, and RealMan/MoveIt components retain their upstream notices and package licenses. The root license does not relicense those works.
+
 > **Reproduction scope:** This repository includes ROS 2 drivers, Gazebo/MoveIt simulation, dual-arm RCM teleoperation, RGB-D perception, and a task state machine. Simulation, perception, and the web interface can be explored without the physical robot, camera, or grippers. Real-robot experiments require the hardware, device-specific calibration, the relevant phantom/material, and an accessible hardware emergency stop. The repository does not provide downloadable trained models or a complete experimental dataset.
 
 ## 0. Prerequisites
@@ -67,12 +69,12 @@ source install/setup.bash
 colcon build
 ```
 
-To build only perception, task execution, or teleoperation and bringup packages:
+To build only perception, the lesion task, or teleoperation and bringup packages:
 
 ```bash
 colcon build --packages-up-to mis_perception
-colcon build --packages-up-to mis_task_manager
-colcon build --packages-select rm_rcm_web_teleop rm_bringup
+colcon build --packages-up-to mis_lesion_task
+colcon build --packages-up-to rm_rcm_web_teleop rm_bringup
 ```
 
 In every new terminal, source both ROS and the workspace (replace the example path with your clone location):
@@ -156,6 +158,70 @@ ros2 topic echo --once /camera/camera/color/camera_info
 
 If there is no image stream, do not start perception or enable robot motion. Check that the device is visible to the current system using the WSL2/USB guide.
 
+### USB Endoscope Camera
+
+The tested USB endoscope uses `/dev/video0` and runs reliably at `800x600`,
+`30 FPS`, and `MJPG`. It provides color only; it does not provide a depth
+stream. Build and source the workspace first:
+
+```bash
+colcon build --packages-up-to rm_rcm_web_teleop mis_perception
+source install/setup.bash
+```
+
+Start the endoscope ROS node:
+
+```bash
+ros2 launch rm_rcm_web_teleop endoscope_camera.launch.py
+```
+
+The node uses the same topics as the RealSense color stream:
+
+```text
+/camera/camera/color/image_raw
+/camera/camera/color/camera_info
+```
+
+The web teleoperator and image viewers can therefore keep their default
+interfaces. Start RGB-only perception with:
+
+```bash
+ros2 launch mis_perception perception.launch.py \
+  rgb_only:=true \
+  color_topic:=/camera/camera/color/image_raw \
+  material_profile:=painted \
+  lesion_profile:=material
+```
+
+RGB-only perception publishes masks, the overlay, detected classes, and lesion
+pixel coordinates. It does not provide depth, camera XYZ, world coordinates,
+or 3D obstacle geometry. The lesion task does not consume perception output for
+planning or safety checks; it uses its own calibration and motion preflight.
+The endoscope therefore cannot provide the depth-dependent outputs available
+from a D405. Verify the streams with:
+
+```bash
+ros2 topic hz /camera/camera/color/image_raw
+ros2 topic hz /perception/overlay
+ros2 topic echo --once /perception/scene
+```
+
+The endoscope's darker, harsher illumination is served by dedicated material
+profiles. Set `material_profile` to one of `endoscope`, `endoscope-bright`,
+`endoscope-dark`, or `endoscope-deep`; each profile has a lesion dome-centre
+detector tuned for its exposure. Under a D405 with valid depth, the node can
+additionally refine masks against depth layers, median-fuse several depth
+frames, fit a lesion local frame with a cut plan, use the YOLO detector, and
+constrain segmentation to a projected STL. YOLO requires the optional
+`ultralytics` package and local weights at `models/best.pt` (or a path supplied
+through `yolo_weights`); the weights are not included in the repository. These
+stages default to off except the lesion frame, which is rate-limited and
+skipped without depth; see
+[`src/ros2_rm_robot/mis_perception/README.md`](src/ros2_rm_robot/mis_perception/README.md)
+for the parameters and their trade-offs. Temporal depth fusion in particular
+makes measurements lag the color frame, so keep the phantom still while a fused
+value is being consumed.
+
 ### SCS215 Grippers
 
 The dual-arm web teleoperator controls SCS215 servos directly over USB. It does not start a servo ROS node or publish servo topics. Install the SDK:
@@ -228,49 +294,38 @@ Open `http://127.0.0.1:8765`. The interface provides tilt, insertion/retraction,
 
 ### Codex Agent Mode
 
-The repository-root `AGENTS.md` is the instruction file for Codex task execution. It defines the observation loop, action schema, task limits, and stop conditions. Agent mode uses online image servoing: Codex reads the latest RGB frame and robot state, sends one small normalized RCM action, waits for completion, and observes again. It does not use the classical `mis_perception` task pipeline or require camera-to-world extrinsics in the control loop; calibrated RCM points are still required.
+The repository-root `AGENTS.md` is the single source of instructions for this
+mode, including its observation loop, action schema, limits, and stop
+conditions. In the current checkout its task definition is explicitly
+unconfigured: the target, success condition, allowed sequence, and recovery
+behavior are not defined, and cutting or retrieval is not authorized. **Do not
+enable Agent motion or start a real task until the owner has completed and
+reviewed that definition and explicitly authorizes the run.**
 
-Start the camera, both RCM chains, and the dual teleoperator first. Keep Agent control disabled while checking the system:
-
-```bash
-ros2 launch rm_rcm_web_teleop dual_web_teleop.launch.py \
-  agent_enabled:=false
-```
-
-After checking the workspace, RCM points, camera view, gripper mapping, and physical emergency stop, explicitly enable the Agent interface:
+The dual teleoperator's Agent API is disabled by default
+(`agent_enabled:=false`). Once the task definition and authorization are in
+place, the operator can enable the interface at launch:
 
 ```bash
 ros2 launch rm_rcm_web_teleop dual_web_teleop.launch.py \
   agent_enabled:=true agent_max_action_hz:=2.0
 ```
 
-In the same Codex session, issue: `Start the task and strictly follow the repository-root AGENTS.md.`
+The local API provides `GET /api/agent/observe`, `POST /api/agent/action`, and
+`POST /api/stop` on `127.0.0.1:8765`. Follow `AGENTS.md` for the request schema
+and operating procedure; do not expose this API to an untrusted network.
+Repository instructions are behavioral guidance, not an operating-system
+security boundary. Use a restricted workspace or container if the Agent must
+be prevented from reading other files.
 
-The Agent uses these local allowlisted endpoints:
-
-```text
-GET  http://127.0.0.1:8765/api/agent/observe
-POST http://127.0.0.1:8765/api/agent/action
-POST http://127.0.0.1:8765/api/stop
-```
-
-An action contains one arm and one small increment. Motion and gripper commands are sent separately:
-
-```json
-{
-  "arm": "left",
-  "tilt_x": 0.0,
-  "tilt_y": -0.25,
-  "insertion": 0.0,
-  "roll": 0.0,
-  "gripper": "hold",
-  "confidence": 0.86
-}
-```
-
-Normalized motion values are in `[-1, 1]` and are rate-limited and checked by the local controller. Stop if the image, target, tool tip, RCM state, or action result is unclear. Software stop does not replace the physical emergency stop. Repository instructions are behavioral guidance, not an operating-system security boundary; use a restricted workspace or container when the Agent must be prevented from reading other files.
-
-At task startup, the instrument tip may not be visible because insertion is insufficient. When the selected arm reports `rcm_initializing: true`, first use small axial insertion/retraction actions; tilt and roll are rejected during initialization. The current controller defines initialization as the tip being within 20 mm of the RCM point. This differs from the RCM calibration requirement of less than 2 mm tool-axis error.
+At task startup, the instrument tip may not be visible because insertion is
+insufficient. When the selected arm reports `rcm_initializing: true`, use only
+small axial insertion/retraction actions; avoid tilt, roll, and base-frame
+translation during initialization. The RCM control mode rejects tilt and roll
+in this state, but do not rely on that guard for other control modes. The
+current controller defines initialization as the tip being within 20 mm of the
+RCM point. This differs from the RCM calibration requirement of less than 2 mm
+tool-axis error.
 
 ### Dual-Arm Motion Examples
 
@@ -282,28 +337,36 @@ ros2 launch rm_bringup rm_65_dual_bringup.launch.py
 
 `rm_example` provides `rm_65_dual_movej` for joint targets and `rm_65_dual_pose` for Cartesian pose targets. Confirm target values, units, and collision clearance before sending motion commands. These commands issue separate arm goals and do not guarantee synchronized motion.
 
-### Perception and Task Execution
+### Perception and the Lesion Task
 
-Start the camera and dual-arm RCM launch first, then start perception, task execution, and the dashboard together:
-
-```bash
-ros2 launch mis_task_manager task_execution.launch.py
-```
-
-This defaults to `motion_enabled:=false` and `dry_run:=true`. For a real run, validate perception, calibration, frames, and workspace, then explicitly enable motion:
+Perception and the lesion task are separate programs with separate launch files; neither starts the other. Start the camera and dual-arm RCM launch first, then perception:
 
 ```bash
-ros2 launch mis_task_manager task_execution.launch.py \
-  motion_enabled:=true dry_run:=false \
-  target_frame:=world \
-  camera_extrinsics_file:=/absolute/path/to/FDU-Embodied-MIS/data/calibration/robot_checkerboard.json \
-  camera_extrinsics_arm:=left \
-  lesion_profile:=painted
+ros2 launch mis_perception perception.launch.py
 ```
 
-Omit the extrinsics arguments when a valid camera-to-`world` TF is already available. Open the dashboard at `http://127.0.0.1:8780`; it reports system readiness and task status. The **Start** button runs one mission per process. The **Emergency Stop** button sends software stop commands but does not replace the hardware emergency stop.
+Perception publishes `/perception/overlay` and `/perception/scene`. The task
+executor does not use either topic for planning or safety checks; the dashboard
+subscribes to them for display only.
 
-The current task executor performs short RCM-constrained visual-servo steps toward object-relative waypoints. It does not implement tissue exposure, boundary-following dissection, grasping, or retrieval. Read the [task manager guide](src/ros2_rm_robot/mis_task_manager/README.md) and [perception guide](src/ros2_rm_robot/mis_perception/README.md) before enabling motion.
+The scripted lesion task lives in `mis_lesion_task`: hand-guided marking of the
+lesion, then a fixed grasp-and-cut sequence, planned from that calibration
+rather than from vision. Before launching it, stop `dual_web_teleop` so the task
+executor can own the SCS215 serial ports; leave the RCM chains running. Read the
+[lesion task guide](src/ros2_rm_robot/mis_lesion_task/README.md) before running
+it.
+
+```bash
+ros2 run mis_lesion_task lesion_calibrate                  # mark the lesion
+ros2 run mis_lesion_task lesion_autocut                    # dry run: prints the waypoint table, moves nothing
+ros2 launch mis_lesion_task lesion_task.launch.py          # one command to run the task, once calibrated
+```
+
+The last command starts the task program and the dashboard together (http://127.0.0.1:8780): the task program prints the waypoint table, preflights the live arms, and then waits, and the page's **Start** button releases it. The two stay separate processes on purpose — the dashboard is an HTTP server, and a surgical sequence must not live inside one, or a browser disconnect would take the motion with it.
+
+The dashboard shows the perception overlay, both arms' RCM state, the gripper ports, and the task progress. **Start** asks the already-running task program to begin; that program re-checks the robot and refuses with its reasons if anything is off, which is what the page displays. **Emergency Stop** latches locally and sends the RCM stop, the driver stop and the driver emergency-stop command for both arms. That stops software motion, not servo enable: keep a hand on the hardware emergency stop.
+
+The dashboard never opens the gripper serial ports. The task program is their only owner and reports the gripper state the page shows; a second process reading the same tty could silently swallow a `WritePos` command.
 
 ### Troubleshooting
 
@@ -312,14 +375,14 @@ The current task executor performs short RCM-constrained visual-servo steps towa
 - `libapi_cpp.so` or `libRM_Service.so` is missing: verify that the library installation was run from `src/ros2_rm_robot/rm_driver/lib` and that `sudo ldconfig` completed. Check with `ldconfig -p | grep -E 'libapi_cpp|libRM_Service'`.
 - The camera node starts but publishes no frames: check the USB 3 connection, `lsusb`/`rs-enumerate-devices`, and whether another program is using the camera. Try a lower resolution or frame rate.
 - Perception publishes masks but no world coordinates: check `target_frame:=world`, the TF from the camera optical frame, or provide checkerboard extrinsics calibrated with `--base-frame world`.
-- The task dashboard Start button is disabled: check that `/perception/scene` is fresh and contains a valid target, both arms are RCM-ready, and MoveIt has acknowledged the current obstacle revision. Start with the default `motion_enabled:=false dry_run:=true` mode.
+- The lesion dashboard's Start button is disabled: the task program is either not running or not ready, and the page names the reason. The usual ones are a missing `data/calibration/lesion_target.json`, RCM points that have drifted from the ones recorded at calibration, and waypoints that fall outside the arm's reach. The same list is printed by `lesion_autocut` at startup.
 - The web page opens but the grippers do not move: check `/dev/serial/by-id/`, the port/ID/baud rate/power in `scs215.yaml`, and that the SDK is installed for `/usr/bin/python3`. The grippers have no force feedback.
 
 ### Recommended Reproduction Order
 
 1. Start the RM65 Gazebo RCM simulation and confirm that RViz, MoveIt, and web teleoperation work.
 2. Start RealSense (or an equivalent recorded/replayed image source), run `mis_perception`, and inspect `/perception/overlay`, the masks, and `/perception/scene`.
-3. Run `task_execution.launch.py` with the default dry-run settings to validate the state machine and dashboard; then check calibration, collision boxes, and RCM state.
+3. Create or verify `data/calibration/lesion_target.json` with `lesion_calibrate`, as described in the [lesion task guide](src/ros2_rm_robot/mis_lesion_task/README.md). Then run `lesion_autocut` without `--run` to print and check the waypoint table, and start `lesion_task.launch.py` to confirm the page reports the preflight result. Keep `dual_web_teleop` stopped so the task executor can own the gripper ports; do not press **Start** unless motion is intended and all hardware checks are complete.
 4. Connect the real arms last. At low speed, check single-arm RCM, dual-arm RCM, camera extrinsics, and grippers. Keep the hardware emergency stop accessible before any real motion.
 
 ### Simulation and TCP Reference
