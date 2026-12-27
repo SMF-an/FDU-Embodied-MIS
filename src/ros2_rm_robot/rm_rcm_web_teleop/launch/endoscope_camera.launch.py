@@ -7,7 +7,10 @@ from launch_ros.actions import Node
 def generate_launch_description():
     return LaunchDescription(
         [
-            DeclareLaunchArgument("device", default_value="/dev/video0"),
+            DeclareLaunchArgument(
+                "device",
+                default_value="/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0",
+            ),
             DeclareLaunchArgument("width", default_value="800"),
             DeclareLaunchArgument("height", default_value="600"),
             DeclareLaunchArgument("fps", default_value="30.0"),

@@ -91,9 +91,10 @@ tagged `base_link` do not match `world` and must be regenerated with
 `--base-frame world`.
 
 ```bash
+cd /absolute/path/to/FDU-Embodied-MIS
 ros2 launch mis_perception perception.launch.py \
   target_frame:=world \
-  camera_extrinsics_file:=/mnt/d/code/linux/FDU-Embodied-MIS/data/calibration/robot_checkerboard.json
+  camera_extrinsics_file:="$PWD/data/calibration/robot_checkerboard.json"
 ```
 
 For the right-arm transform, set `camera_extrinsics_arm:=right`. The dual-arm checkerboard calibration file stores transforms under `arms.left.matrix` and `arms.right.matrix`; the launch argument defaults to `left`.

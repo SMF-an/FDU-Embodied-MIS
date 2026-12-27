@@ -1,6 +1,6 @@
 servos:
   left:
-    port: "/dev/ttyACM1"
+    port: "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B90152150-if00"
     servo_id: 1
     baud_rate: 1000000
     open_position: 762
@@ -9,7 +9,7 @@ servos:
     max_position: 1003
     speed: 50
   right:
-    port: "/dev/ttyACM0"
+    port: "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91030864-if00"
     servo_id: 1
     baud_rate: 1000000
     open_position: 450

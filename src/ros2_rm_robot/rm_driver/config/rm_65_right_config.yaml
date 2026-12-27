@@ -1,6 +1,6 @@
 rm_driver:
   ros__parameters:
-    arm_ip: "192.168.1.19"
+    arm_ip: "192.168.1.18"
     tcp_port: 8080
     arm_type: "RM_65"
     arm_dof: 6
@@ -11,7 +11,7 @@ rm_driver:
     # ROS 配置单位为 m；驱动写入控制器 rm_frame_t.z 时转换为 mm，因此示教器显示为 0.125 mm
     tool_com_z_m: 0.000125
     verify_movej: true
-    udp_ip: "192.168.1.101"
+    udp_ip: "192.168.1.100"
     udp_cycle: 5
     udp_port: 8090
     udp_force_coordinate: 0

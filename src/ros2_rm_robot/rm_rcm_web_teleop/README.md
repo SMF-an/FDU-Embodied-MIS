@@ -66,8 +66,10 @@ Camera streaming requires `cv_bridge` and `sensor_msgs`. The two arms plan indep
 
 ## USB Endoscope Camera
 
-The tested USB endoscope can publish a ROS color stream from `/dev/video0` at
-`800x600`, `30 FPS`, and `MJPG`:
+On the current machine, `/dev/video0` is the laptop's built-in camera. The USB
+endoscope is `/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0`
+(currently `/dev/video2`) and can publish a ROS color stream at `800x600`,
+`30 FPS`, and `MJPG`:
 
 ```bash
 ros2 launch rm_rcm_web_teleop endoscope_camera.launch.py
@@ -82,8 +84,12 @@ when needed:
 
 ```bash
 ros2 launch rm_rcm_web_teleop endoscope_camera.launch.py \
-  device:=/dev/video0 width:=800 height:=600 fps:=30
+  device:=/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0 \
+  width:=800 height:=600 fps:=30
 ```
+
+On another machine, check `/dev/v4l/by-id/` and pass the endoscope's actual
+device path through `device`.
 
 This camera provides color only. It does not publish a depth image, so
 `mis_perception` and task execution paths that require aligned depth, 3D

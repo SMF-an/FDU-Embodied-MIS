@@ -160,7 +160,7 @@ ros2 topic echo --once /camera/camera/color/camera_info
 
 ### USB 内窥镜相机
 
-已验证的 USB 内窥镜使用 `/dev/video0`，可稳定运行在 `800x600`、`30 FPS`、`MJPG`。它只提供彩色图像，不提供深度图像。先编译并加载工作空间：
+当前机器的笔记本内置摄像头是 `/dev/video0`，USB 内窥镜使用稳定设备路径 `/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0`（当前对应 `/dev/video2`），可稳定运行在 `800x600`、`30 FPS`、`MJPG`。它只提供彩色图像，不提供深度图像。其他机器请先检查 `/dev/v4l/by-id/` 并将实际内窥镜设备路径传给 `device` 参数。先编译并加载工作空间：
 
 ```bash
 colcon build --packages-select rm_rcm_web_teleop mis_perception

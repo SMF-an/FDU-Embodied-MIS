@@ -10,7 +10,10 @@ from sensor_msgs.msg import CameraInfo, Image
 class EndoscopeCameraNode(Node):
     def __init__(self) -> None:
         super().__init__("endoscope_camera")
-        self.declare_parameter("device", "/dev/video0")
+        self.declare_parameter(
+            "device",
+            "/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0",
+        )
         self.declare_parameter("width", 800)
         self.declare_parameter("height", 600)
         self.declare_parameter("fps", 30.0)

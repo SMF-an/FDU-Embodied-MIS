@@ -160,9 +160,12 @@ If there is no image stream, do not start perception or enable robot motion. Che
 
 ### USB Endoscope Camera
 
-The tested USB endoscope uses `/dev/video0` and runs reliably at `800x600`,
-`30 FPS`, and `MJPG`. It provides color only; it does not provide a depth
-stream. Build and source the workspace first:
+On the current machine, `/dev/video0` is the laptop's built-in camera. The USB
+endoscope is `/dev/v4l/by-id/usb-HES-251107-K_Medsurg_20200727_110-video-index0`
+(currently `/dev/video2`) and runs reliably at `800x600`, `30 FPS`, and `MJPG`.
+It provides color only; it does not provide a depth stream. On another machine,
+check `/dev/v4l/by-id/` and pass the actual endoscope path through `device`.
+Build and source the workspace first:
 
 ```bash
 colcon build --packages-up-to rm_rcm_web_teleop mis_perception
