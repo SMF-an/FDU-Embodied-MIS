@@ -37,9 +37,6 @@ echo "ROS2 Humble installation started!"
 echo "Installation logs will be saved to ${LOG_FILE}"
 echo "Installation errors will be saved to ${ERR_FILE}"
 
-# No Password sudo config
-sudo sed -i 's/^%sudo.*/%sudo ALL=(ALL) NOPASSWD:ALL/g' /etc/sudoers
-
 # Get architecture of the system
 if [ $(uname -m) = "x86_64" ]; then
   MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu/"
@@ -61,7 +58,7 @@ sudo echo "" > /etc/apt/sources.list.d/realman_ros2.list
 echo "deb $MIRROR focal main restricted universe multiverse" >> /etc/apt/sources.list
 echo "deb $MIRROR focal-updates main restricted universe multiverse" >> /etc/apt/sources.list
 echo "deb $MIRROR focal-backports main restricted universe multiverse" >> /etc/apt/sources.list
-echo "deb [arch=$(dpkg --print-architecture)] https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" >> /etc/apt/sources.list.d/realman_ros2.list
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" >> /etc/apt/sources.list.d/realman_ros2.list
 
 
 if [ $(uname -m) = "x86_64" ]; then
@@ -82,7 +79,7 @@ sudo echo "" > /etc/apt/sources.list.d/realman_ros2.list
 echo "deb $MIRROR jammy main restricted universe multiverse" >> /etc/apt/sources.list
 echo "deb $MIRROR jammy-updates main restricted universe multiverse" >> /etc/apt/sources.list
 echo "deb $MIRROR jammy-backports main restricted universe multiverse" >> /etc/apt/sources.list
-echo "deb [arch=$(dpkg --print-architecture)] https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu jammy main" >> /etc/apt/sources.list.d/realman_ros2.list
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu jammy main" >> /etc/apt/sources.list.d/realman_ros2.list
 if [ $(uname -m) = "x86_64" ]; then
   echo "deb http://security.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
 else

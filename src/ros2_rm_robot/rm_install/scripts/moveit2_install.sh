@@ -80,9 +80,7 @@ if [ "$(lsb_release -sc)" = "focal" ]; then
 elif [ "$(lsb_release -sc)" = "jammy" ]; then
     # Install moveit
     sudo apt-get install ros-humble-moveit -y
-    # sudo apt-get install ros-foxy-moveit-visual-tools -y
-    # Warning: Installing all subpackages of moveit may cause dependency conflicts, please do so with caution.
-    sudo apt-get install ros-humble-moveit-* -y
+    # Avoid the wildcard: some Humble subpackages contain conflicting files.
     # Install ros_control
     sudo apt-get install ros-humble-controller-interface ros-humble-controller-manager-msgs ros-humble-controller-manager
 fi

@@ -10,3 +10,9 @@ models/
 data/
 
 cmd.txt
+
+# ROS 2 installation logs
+src/ros2_rm_robot/rm_install/scripts/ros2_humble_install.log
+src/ros2_rm_robot/rm_install/scripts/ros2_humble_install.err
+src/ros2_rm_robot/rm_install/scripts/moveit2_install.log
+src/ros2_rm_robot/rm_install/scripts/moveit2_install.err
