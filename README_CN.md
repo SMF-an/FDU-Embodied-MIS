@@ -198,7 +198,7 @@ ros2 topic hz /perception/overlay
 ros2 topic echo --once /perception/scene
 ```
 
-针对内窥镜较暗、较硬的光照，另外提供了 `material_profile:=endoscope`、`endoscope-bright`、`endoscope-dark`、`endoscope-deep` 四个材质 profile，各自带有独立的病灶穹顶圆心检测。在 D405 且有有效深度时，节点还可以按深度层精修 mask、对多帧深度做中值融合、拟合病灶局部坐标系并给出切割规划、改用 `models/best.pt` 的 YOLO 检测结果，以及用投影的 STL 约束分割范围。除病灶局部坐标系外这些默认关闭；病灶局部坐标系无深度时会自动跳过，且有独立限频。参数与取舍见 [`src/ros2_rm_robot/mis_perception/README.md`](src/ros2_rm_robot/mis_perception/README.md)。特别注意多帧深度融合会让测量结果滞后于彩色帧，在消费融合值时请保持模体静止。
+针对内窥镜较暗、较硬的光照，另外提供了 `material_profile:=endoscope`、`endoscope-bright`、`endoscope-dark`、`endoscope-deep` 四个材质 profile，各自带有独立的病灶穹顶圆心检测。在 D405 且有有效深度时，节点还可以按深度层精修 mask、对多帧深度做中值融合、拟合病灶局部坐标系并给出切割规划、改用仓库提供的 `models/best.pt` YOLO 权重，以及用投影的 STL 约束分割范围。YOLO 还需单独安装 `ultralytics`。除病灶局部坐标系外这些默认关闭；病灶局部坐标系无深度时会自动跳过，且有独立限频。参数与取舍见 [`src/ros2_rm_robot/mis_perception/README.md`](src/ros2_rm_robot/mis_perception/README.md)。特别注意多帧深度融合会让测量结果滞后于彩色帧，在消费融合值时请保持模体静止。
 
 ### SCS215 夹爪
 

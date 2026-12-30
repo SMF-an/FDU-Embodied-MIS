@@ -207,9 +207,10 @@ the node fits concentric rings inside the detected box to recover the dome's
 centre and radius and publishes a round disk instead of a rectangle, falling back
 to the box when the fit fails.
 
-This backend needs the `ultralytics` package, which is **not** a ROS dependency
-and is not installed in the interpreter the node runs on. Install it only if you
-want this backend:
+The default weights at `models/best.pt` are included in the repository; custom
+weights can be selected with `yolo_weights`. This backend also needs the
+`ultralytics` package, which is **not** a ROS dependency and is not installed in
+the interpreter the node runs on. Install it only if you want this backend:
 
 ```bash
 /usr/bin/python3 -m pip install ultralytics

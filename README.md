@@ -216,8 +216,9 @@ detector tuned for its exposure. Under a D405 with valid depth, the node can
 additionally refine masks against depth layers, median-fuse several depth
 frames, fit a lesion local frame with a cut plan, use the YOLO detector, and
 constrain segmentation to a projected STL. YOLO requires the optional
-`ultralytics` package and local weights at `models/best.pt` (or a path supplied
-through `yolo_weights`); the weights are not included in the repository. These
+`ultralytics` package and weights at `models/best.pt` (or a path supplied
+through `yolo_weights`). The default `models/best.pt` weights are included in
+the repository. These
 stages default to off except the lesion frame, which is rate-limited and
 skipped without depth; see
 [`src/ros2_rm_robot/mis_perception/README.md`](src/ros2_rm_robot/mis_perception/README.md)
